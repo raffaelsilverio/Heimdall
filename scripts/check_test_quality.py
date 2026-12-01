@@ -38,7 +38,11 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="heimdall-cover-") as directory:
         profile = Path(directory) / "coverage.out"
-        tests = run(["go", "test", "-race", "-count=1", f"-coverprofile={profile}", "./..."])
+        # The race detector and the SQLite-heavy suites are memory/CPU
+        # intensive. Serializing package binaries keeps the gate deterministic
+        # on loaded or small CI hosts instead of letting unrelated packages
+        # time out while competing for scheduling.
+        tests = run(["go", "test", "-race", "-count=1", "-p", "1", f"-coverprofile={profile}", "./..."])
         print(tests.stdout, end="")
         print(tests.stderr, file=sys.stderr, end="")
         if tests.returncode:

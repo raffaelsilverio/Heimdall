@@ -1,7 +1,7 @@
 GO ?= go
 PYTHON ?= python3
 
-.PHONY: check fmt-check modules-check architecture-check file-size-check vet lint staticcheck govulncheck browser-test test test-quality build
+.PHONY: check fmt-check modules-check architecture-check file-size-check vet lint staticcheck govulncheck browser-test browser-smoke test test-quality build
 
 check: fmt-check modules-check architecture-check file-size-check vet lint staticcheck govulncheck browser-test test-quality build
 
@@ -23,6 +23,11 @@ file-size-check:
 
 browser-test:
 	$(PYTHON) -m unittest discover -s browser/tests -t browser
+
+# Opt-in: requires Playwright plus a downloaded Chromium build. Never part of
+# `make check`.
+browser-smoke:
+	$(PYTHON) browser/scripts/smoke_playwright.py
 
 vet:
 	$(GO) vet ./...

@@ -1,0 +1,381 @@
+"""Opt-in Playwright/Chromium driver with isolated browser contexts.
+
+The worker stays fail-closed by default: this driver is only selected when the
+operator passes ``--driver playwright``. Playwright is imported lazily, so the
+default worker and the whole test suite keep running with the standard library
+only.
+
+The Playwright sync API is thread-affine, while the worker serves requests from
+many threads. Every Playwright object is therefore created and used on one
+dedicated owner thread; other threads submit calls through a serial executor.
+
+Contexts are isolated per session: each session gets a fresh browser context,
+never a shared page, and options are fixed here instead of being accepted from
+the network. Cookies and storage state stay in that context and are never part
+of session metadata.
+"""
+
+from __future__ import annotations
+
+import queue
+import threading
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Optional, Protocol, Set
+
+from .driver import DriverUnavailable
+from .protocol import (
+    Navigation,
+    Session,
+    ValidationError,
+    validate_navigation_url,
+)
+
+MIN_CONTEXTS = 1
+MAX_CONTEXTS = 32
+DEFAULT_MAX_CONTEXTS = 8
+START_TIMEOUT_SECONDS = 30.0
+OPERATION_TIMEOUT_SECONDS = 15.0
+NAVIGATION_TIMEOUT_MS = 15_000
+STOP_TIMEOUT_SECONDS = 10.0
+
+# Fixed per-context policy. These options are never read from a request.
+CONTEXT_OPTIONS: Dict[str, Any] = {
+    "accept_downloads": False,
+    "bypass_csp": False,
+    "color_scheme": "light",
+    "ignore_https_errors": False,
+    "java_script_enabled": True,
+    "locale": "en-US",
+    "permissions": [],
+    "service_workers": "allow",
+    "timezone_id": "UTC",
+    "viewport": {"width": 1280, "height": 800},
+}
+
+# Containment flags only. The OS sandbox is kept enabled: --no-sandbox is never
+# passed, even when Chromium fails to start in a constrained environment.
+LAUNCH_ARGS = [
+    "--disable-component-update",
+    "--disable-default-apps",
+    "--disable-extensions",
+    "--disable-sync",
+    "--metrics-recording-only",
+    "--mute-audio",
+    "--no-default-browser-check",
+    "--no-first-run",
+]
+
+
+class BrowserRuntime(Protocol):
+    """The small surface the driver needs from a real browser runtime."""
+
+    def start(self) -> None:
+        ...
+
+    def new_context(self, session: Session) -> None:
+        ...
+
+    def navigate(self, session_id: str, url: str) -> Navigation:
+        ...
+
+    def close_context(self, session_id: str) -> None:
+        ...
+
+    def stop(self) -> None:
+        ...
+
+
+class ChromiumRuntime:
+    """Real Playwright runtime. Imports Playwright only when started."""
+
+    name = "playwright"
+
+    def __init__(self, headless: bool = True) -> None:
+        self._headless = headless
+        self._playwright: Any = None
+        self._browser: Any = None
+        self._contexts: Dict[str, Any] = {}
+        self._pages: Dict[str, Any] = {}
+
+    def start(self) -> None:
+        if self._browser is not None:
+            return
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError as exc:  # pragma: no cover - depends on install
+            raise DriverUnavailable(
+                "Playwright is not installed in the browser worker environment"
+            ) from exc
+        manager = sync_playwright()
+        try:
+            playwright = manager.start()
+            browser = playwright.chromium.launch(
+                headless=self._headless, args=list(LAUNCH_ARGS)
+            )
+        except Exception as exc:  # pragma: no cover - depends on install
+            try:
+                manager.stop()
+            except Exception:
+                pass
+            raise DriverUnavailable("Chromium could not be launched") from exc
+        self._playwright = playwright
+        self._browser = browser
+
+    def new_context(self, session: Session) -> None:
+        if self._browser is None:
+            raise DriverUnavailable("the browser runtime is not started")
+        if session.session_id in self._contexts:
+            raise DriverUnavailable("a browser context already exists for this session")
+        context = self._browser.new_context(**CONTEXT_OPTIONS)
+        try:
+            page = context.new_page()
+        except Exception:
+            try:
+                context.close()
+            except Exception:
+                pass
+            raise
+        self._contexts[session.session_id] = context
+        self._pages[session.session_id] = page
+
+    def navigate(self, session_id: str, url: str) -> Navigation:
+        page = self._pages.get(session_id)
+        if page is None:
+            raise DriverUnavailable("no browser page exists for this session")
+        response = page.goto(
+            url, wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS
+        )
+        status = int(response.status) if response is not None else 0
+        return Navigation(url=str(page.url), status=status)
+
+    def close_context(self, session_id: str) -> None:
+        context = self._contexts.get(session_id)
+        if context is None:
+            return
+        context.close()
+        self._contexts.pop(session_id, None)
+        self._pages.pop(session_id, None)
+
+    def stop(self) -> None:
+        for session_id in list(self._contexts):
+            try:
+                self.close_context(session_id)
+            except Exception:
+                pass
+        self._pages.clear()
+        browser, playwright = self._browser, self._playwright
+        self._browser = None
+        self._playwright = None
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+        if playwright is not None:
+            try:
+                playwright.stop()
+            except Exception:
+                pass
+
+
+@dataclass
+class _Task:
+    function: Callable[..., Any]
+    args: tuple[Any, ...]
+    event: threading.Event = field(default_factory=threading.Event)
+    result: Any = None
+    error: Optional[BaseException] = None
+
+
+class OwnerThread:
+    """Serial executor that owns every thread-affine runtime call."""
+
+    def __init__(self) -> None:
+        self._tasks: "queue.Queue[Optional[_Task]]" = queue.Queue()
+        self._thread = threading.Thread(
+            target=self._run, name="playwright-owner", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            task = self._tasks.get()
+            if task is None:
+                return
+            try:
+                task.result = task.function(*task.args)
+            except BaseException as exc:  # noqa: BLE001 - re-raised in the caller
+                task.error = exc
+            finally:
+                task.event.set()
+
+    def call(self, function: Callable[..., Any], *args: Any, timeout: float) -> Any:
+        task = _Task(function=function, args=args)
+        self._tasks.put(task)
+        if not task.event.wait(timeout):
+            raise DriverUnavailable("the browser owner thread did not answer in time")
+        if task.error is not None:
+            raise task.error
+        return task.result
+
+    def stop(self, timeout: float = STOP_TIMEOUT_SECONDS) -> None:
+        self._tasks.put(None)
+        self._thread.join(timeout=timeout)
+
+
+class PlaywrightDriver:
+    """Driver that creates one isolated Chromium context per session."""
+
+    name = "playwright"
+    browser = "chromium"
+
+    def __init__(
+        self,
+        headless: bool = True,
+        max_contexts: int = DEFAULT_MAX_CONTEXTS,
+        runtime_factory: Optional[Callable[[], BrowserRuntime]] = None,
+        operation_timeout: float = OPERATION_TIMEOUT_SECONDS,
+        start_timeout: float = START_TIMEOUT_SECONDS,
+    ) -> None:
+        if not MIN_CONTEXTS <= max_contexts <= MAX_CONTEXTS:
+            raise ValueError(
+                f"max_contexts must be between {MIN_CONTEXTS} and {MAX_CONTEXTS}"
+            )
+        if operation_timeout <= 0 or start_timeout <= 0:
+            raise ValueError("browser driver timeouts must be positive")
+        self._max_contexts = max_contexts
+        self._operation_timeout = operation_timeout
+        self._start_timeout = start_timeout
+        self._factory = runtime_factory or (lambda: ChromiumRuntime(headless=headless))
+        self._executor = OwnerThread()
+        self._lock = threading.Lock()
+        self._runtime: Optional[BrowserRuntime] = None
+        self._contexts: Set[str] = set()
+        self._failure: Optional[str] = None
+        self._closed = False
+
+    def available(self) -> bool:
+        try:
+            self._ensure_started()
+            return True
+        except DriverUnavailable:
+            return False
+
+    def _ensure_started(self) -> BrowserRuntime:
+        with self._lock:
+            if self._closed:
+                raise DriverUnavailable("the browser driver is shut down")
+            if self._runtime is not None:
+                return self._runtime
+            if self._failure is not None:
+                raise DriverUnavailable(self._failure)
+            runtime = self._factory()
+            try:
+                self._executor.call(runtime.start, timeout=self._start_timeout)
+            except DriverUnavailable as exc:
+                self._stop_failed_runtime(runtime)
+                self._failure = str(exc) or "the browser driver is unavailable"
+                raise DriverUnavailable(self._failure) from exc
+            except Exception as exc:
+                self._stop_failed_runtime(runtime)
+                self._failure = "the browser driver could not start"
+                raise DriverUnavailable(self._failure) from exc
+            self._runtime = runtime
+            return runtime
+
+    def _stop_failed_runtime(self, runtime: BrowserRuntime) -> None:
+        """Best-effort cleanup after a failed start on the owner thread."""
+
+        try:
+            self._executor.call(runtime.stop, timeout=STOP_TIMEOUT_SECONDS)
+        except BaseException:
+            pass
+
+    def open(self, session: Session) -> None:
+        runtime = self._ensure_started()
+        with self._lock:
+            if session.session_id in self._contexts:
+                raise DriverUnavailable("a browser context already exists for this session")
+            if len(self._contexts) >= self._max_contexts:
+                raise DriverUnavailable("the browser context limit was reached")
+            self._contexts.add(session.session_id)
+        try:
+            self._executor.call(
+                runtime.new_context, session, timeout=self._operation_timeout
+            )
+        except BaseException:
+            with self._lock:
+                self._contexts.discard(session.session_id)
+            raise
+
+    def navigate(self, session_id: str, url: str) -> Navigation:
+        with self._lock:
+            if self._closed:
+                raise DriverUnavailable("the browser driver is shut down")
+            if session_id not in self._contexts:
+                raise DriverUnavailable("the session has no browser context")
+            runtime = self._runtime
+            if runtime is None:
+                raise DriverUnavailable("the browser runtime is not started")
+        navigation = self._executor.call(
+            runtime.navigate,
+            session_id,
+            url,
+            timeout=self._operation_timeout + 5.0,
+        )
+        try:
+            validate_navigation_url(navigation.url)
+        except ValidationError as exc:
+            raise DriverUnavailable(
+                "the browser finished on an unsupported URL scheme"
+            ) from exc
+        if not 0 <= navigation.status <= 599:
+            raise DriverUnavailable("the browser returned an invalid status code")
+        return navigation
+
+    def close(self, session_id: str) -> None:
+        with self._lock:
+            if session_id not in self._contexts:
+                return
+            runtime = self._runtime
+        if runtime is None:
+            with self._lock:
+                self._contexts.discard(session_id)
+            return
+        try:
+            self._executor.call(
+                runtime.close_context, session_id, timeout=self._operation_timeout
+            )
+        except BaseException:
+            # Keep the id tracked so the caller can retry the close instead of
+            # leaking a live browser context.
+            raise
+        with self._lock:
+            self._contexts.discard(session_id)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            runtime = self._runtime
+            self._runtime = None
+            self._contexts.clear()
+        if runtime is not None:
+            try:
+                self._executor.call(runtime.stop, timeout=STOP_TIMEOUT_SECONDS)
+            except BaseException:
+                pass
+        self._executor.stop()
+
+
+def build_driver(name: str, headless: bool = True) -> Any:
+    """Build the configured driver, rejecting unknown names."""
+
+    if name == "unavailable":
+        from .driver import UnavailableDriver
+
+        return UnavailableDriver()
+    if name == "playwright":
+        return PlaywrightDriver(headless=headless)
+    raise ValueError(f"unknown browser driver {name!r}")

@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Opt-in smoke test for the real Playwright/Chromium driver.
+
+This script is deliberately outside ``make check``: it needs Playwright, a
+downloaded Chromium build, and a real browser process. It starts the worker on a
+free loopback port, exercises the authenticated session lifecycle and one real
+navigation against a local page, and shuts the worker down gracefully.
+
+Run from ``browser/`` after installing the optional dependency:
+
+    python3 -m pip install -e '.[playwright]'
+    python3 -m playwright install chromium
+    python3 scripts/smoke_playwright.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Optional
+
+BROWSER_DIR = Path(__file__).resolve().parent.parent
+STARTUP_TIMEOUT = 45.0
+REQUEST_TIMEOUT = 15.0
+SCOPE_HASH = "e" * 64
+LOG_SECRET_MARKER = "smoke-query-marker"
+
+
+class LocalPage(BaseHTTPRequestHandler):
+    """Tiny page so navigation can be exercised without external network."""
+
+    def do_GET(self) -> None:  # noqa: N802
+        body = b"<!doctype html><title>heimdall smoke</title><p>ok</p>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
+        return None
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        return int(listener.getsockname()[1])
+
+
+def call(
+    base: str,
+    token: str,
+    method: str,
+    path: str,
+    payload: Optional[dict[str, Any]] = None,
+) -> tuple[int, Any]:
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    request = urllib.request.Request(base + path, data=data, method=method)
+    request.add_header("Authorization", "Bearer " + token)
+    request.add_header("Accept", "application/json")
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+            body = response.read()
+            return response.status, json.loads(body) if body else None
+    except urllib.error.HTTPError as exc:
+        body = exc.read()
+        return exc.code, json.loads(body) if body else None
+
+
+def wait_for_health(base: str, token: str, deadline: float) -> dict[str, Any]:
+    last_error = "no response"
+    while time.monotonic() < deadline:
+        try:
+            status, payload = call(base, token, "GET", "/healthz")
+            if status == 200 and isinstance(payload, dict):
+                return payload
+            last_error = f"status {status}"
+        except (urllib.error.URLError, OSError) as exc:
+            last_error = str(exc)
+        time.sleep(0.25)
+    raise RuntimeError(f"the browser worker did not become healthy: {last_error}")
+
+
+def fail(message: str, log_path: Path) -> int:
+    print(f"smoke failed: {message}", file=sys.stderr)
+    if log_path.exists():
+        print("--- worker log ---", file=sys.stderr)
+        print(log_path.read_text(errors="replace")[-4000:], file=sys.stderr)
+    return 1
+
+
+def run_smoke(base: str, token: str, page_url: str, environment: dict[str, str]) -> int:
+    with tempfile.TemporaryDirectory(prefix="heimdall-browser-smoke-") as directory:
+        log_path = Path(directory) / "worker.log"
+        with log_path.open("w", encoding="utf-8") as log:
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "heimdall_browser",
+                    "--driver",
+                    "playwright",
+                    "--port",
+                    base.rsplit(":", 1)[1],
+                    "--max-sessions",
+                    "2",
+                ],
+                cwd=str(BROWSER_DIR),
+                env=environment,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+            try:
+                health = wait_for_health(
+                    base, token, time.monotonic() + STARTUP_TIMEOUT
+                )
+                driver = health.get("driver", {})
+                if driver.get("name") != "playwright" or not driver.get("available"):
+                    return fail(f"unexpected health payload: {health!r}", log_path)
+
+                request = {
+                    "program_id": "smoke-program",
+                    "test_account_id": "smoke-account",
+                    "scope_hash": SCOPE_HASH,
+                    "policy_revision": 1,
+                }
+                status, opened = call(base, token, "POST", "/v1/sessions", request)
+                if status != 201 or not isinstance(opened, dict):
+                    return fail(f"open session returned {status}: {opened!r}", log_path)
+                session_id = opened.get("session_id")
+                if not isinstance(session_id, str):
+                    return fail("open session omitted the session id", log_path)
+                forbidden = ("cookie", "token", "authorization", "storage_state")
+                serialized = json.dumps(opened).lower()
+                if any(word in serialized for word in forbidden):
+                    return fail("session metadata leaked a secret field", log_path)
+
+                status, duplicate = call(base, token, "POST", "/v1/sessions", request)
+                if status != 409:
+                    return fail(f"duplicate session returned {status}: {duplicate!r}", log_path)
+
+                status, fetched = call(base, token, "GET", f"/v1/sessions/{session_id}")
+                if status != 200 or fetched != opened:
+                    return fail(f"get session returned {status}: {fetched!r}", log_path)
+
+                status, navigation = call(
+                    base,
+                    token,
+                    "POST",
+                    f"/v1/sessions/{session_id}/navigate",
+                    {"url": page_url},
+                )
+                if status != 200 or navigation != {"url": page_url, "status": 200}:
+                    return fail(f"navigate returned {status}: {navigation!r}", log_path)
+
+                status, _ = call(base, token, "DELETE", f"/v1/sessions/{session_id}")
+                if status != 204:
+                    return fail(f"close session returned {status}", log_path)
+                status, _ = call(base, token, "GET", f"/v1/sessions/{session_id}")
+                if status != 404:
+                    return fail(f"closed session still readable: {status}", log_path)
+            finally:
+                process.send_signal(signal.SIGTERM)
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+
+        if process.returncode != 0:
+            return fail(f"worker exited with {process.returncode}", log_path)
+        if LOG_SECRET_MARKER in log_path.read_text(errors="replace"):
+            return fail("worker log leaked the navigation query string", log_path)
+    print("smoke ok: playwright chromium session lifecycle and navigation passed")
+    return 0
+
+
+def main() -> int:
+    token = secrets.token_urlsafe(32)
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    environment = dict(os.environ)
+    environment["HEIMDALL_BROWSER_TOKEN"] = token
+
+    page_server = ThreadingHTTPServer(("127.0.0.1", 0), LocalPage)
+    page_thread = threading.Thread(target=page_server.serve_forever, daemon=True)
+    page_thread.start()
+    page_url = f"http://127.0.0.1:{page_server.server_address[1]}/smoke?{LOG_SECRET_MARKER}=1"
+    try:
+        return run_smoke(base, token, page_url, environment)
+    finally:
+        page_server.shutdown()
+        page_server.server_close()
+        page_thread.join(timeout=2)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

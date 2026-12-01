@@ -25,7 +25,8 @@ The target fails on:
 - fresh race-enabled test failures and critical-package coverage drops
   (`scripts/check_test_quality.py` runs `-count=1`);
 - failures in the Python browser-worker protocol and session-isolation tests
-  (`make browser-test`; standard library only, no browser launch);
+  (`make browser-test`; standard library only, no browser launch); the real
+  Chromium smoke test is opt-in (`make browser-smoke`) and requires Playwright;
 - build failures.
 
 Pull requests and pushes to the primary branch must pass this workflow. Keep

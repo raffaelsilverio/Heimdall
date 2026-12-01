@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "heimdall-browser"
+version = "0.1.0"
+description = "Loopback browser worker for the Heimdall offensive-security harness"
+requires-python = ">=3.9"
+# The fail-closed worker only needs the standard library.
+dependencies = []
+
+[project.optional-dependencies]
+# Enables `--driver playwright`. Pin the exact version and browser build during
+# deployment review; the range only bounds what this project was written for.
+playwright = ["playwright>=1.49,<2"]
+
+[project.scripts]
+heimdall-browser = "heimdall_browser.__main__:main"
+
+[tool.setuptools]
+packages = ["heimdall_browser"]

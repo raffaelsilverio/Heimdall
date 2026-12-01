@@ -7,16 +7,19 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 PROTOCOL_VERSION = "1"
 MAX_BODY_BYTES = 16 * 1024
 MAX_POLICY_REVISION = 1_000_000_000
+MAX_URL_BYTES = 2048
 
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SCOPE_HASH_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _SESSION_KEYS = frozenset(
     {"program_id", "test_account_id", "scope_hash", "policy_revision"}
 )
+_NAVIGATION_KEYS = frozenset({"url"})
 
 
 class ValidationError(ValueError):
@@ -54,6 +57,17 @@ class Session:
                 "%Y-%m-%dT%H:%M:%SZ"
             ),
         }
+
+
+@dataclass(frozen=True)
+class Navigation:
+    """Secret-free outcome of one top-level navigation."""
+
+    url: str
+    status: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"url": self.url, "status": self.status}
 
 
 def _require_object(payload: Any) -> Mapping[str, Any]:
@@ -97,6 +111,38 @@ def parse_session_request(payload: Any) -> SessionRequest:
         scope_hash=scope_hash,
         policy_revision=policy_revision,
     )
+
+
+def parse_navigation_request(payload: Any) -> str:
+    body = _require_object(payload)
+    if set(body) != _NAVIGATION_KEYS:
+        raise ValidationError("body must contain exactly url")
+    return validate_navigation_url(body.get("url"))
+
+
+def validate_navigation_url(url: Any) -> str:
+    if not isinstance(url, str):
+        raise ValidationError("url must be a string")
+    if not 1 <= len(url) <= MAX_URL_BYTES:
+        raise ValidationError(f"url must be between 1 and {MAX_URL_BYTES} bytes")
+    for character in url:
+        if not 0x21 <= ord(character) <= 0x7E:
+            raise ValidationError("url must contain printable ASCII bytes only")
+    if "\\" in url:
+        raise ValidationError("url must not contain backslashes")
+    try:
+        parts = urlsplit(url)
+        hostname = parts.hostname
+        parts.port  # noqa: B018 - validates the port
+    except ValueError as exc:
+        raise ValidationError("url is not a valid absolute URL") from exc
+    if parts.scheme not in ("http", "https"):
+        raise ValidationError("url must use http or https")
+    if not hostname:
+        raise ValidationError("url must include a host")
+    if parts.username is not None or parts.password is not None:
+        raise ValidationError("url must not include credentials")
+    return url
 
 
 def _reject_constant(value: str) -> None:

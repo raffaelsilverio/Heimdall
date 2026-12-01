@@ -9,9 +9,12 @@ import signal
 import sys
 import threading
 
-from .driver import UnavailableDriver
+from .playwright_driver import build_driver
 from .server import LOOPBACK_HOST, build_server
 from .sessions import DEFAULT_MAX_SESSIONS, SessionManager
+
+DEFAULT_DRIVER = "unavailable"
+DRIVER_CHOICES = ("unavailable", "playwright")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -24,11 +27,23 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_MAX_SESSIONS,
         help="Maximum concurrent isolated browser sessions",
     )
+    parser.add_argument(
+        "--driver",
+        choices=DRIVER_CHOICES,
+        default=os.environ.get("HEIMDALL_BROWSER_DRIVER", DEFAULT_DRIVER),
+        help="Browser driver (unavailable keeps the fail-closed default)",
+    )
+    parser.add_argument(
+        "--headed",
+        action="store_true",
+        help="Launch Chromium with a visible window instead of headless",
+    )
     args = parser.parse_args(argv)
 
     token = os.environ.get("HEIMDALL_BROWSER_TOKEN", "")
     try:
-        manager = SessionManager(UnavailableDriver(), max_sessions=args.max_sessions)
+        driver = build_driver(args.driver, headless=not args.headed)
+        manager = SessionManager(driver, max_sessions=args.max_sessions)
         server = build_server(manager, token=token, host=args.host, port=args.port)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -45,7 +60,11 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
 
-    print(f"heimdall browser worker listening on http://{args.host}:{args.port}", flush=True)
+    print(
+        f"heimdall browser worker listening on http://{args.host}:{args.port} "
+        f"driver={args.driver}",
+        flush=True,
+    )
     try:
         server.serve_forever(poll_interval=0.5)
     finally:

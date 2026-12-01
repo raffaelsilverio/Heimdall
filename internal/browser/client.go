@@ -124,6 +124,34 @@ func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
 	return err
 }
 
+// Navigate asks the worker to navigate one live session to an already
+// authorized URL. The worker only enforces transport shape; the caller must
+// authorize the target against the program scope before calling.
+func (c *Client) Navigate(ctx context.Context, sessionID, target string) (Navigation, error) {
+	if err := validateSessionID(sessionID); err != nil {
+		return Navigation{}, err
+	}
+	if err := ValidateNavigationURL(target); err != nil {
+		return Navigation{}, err
+	}
+	raw, err := c.do(ctx, http.MethodPost,
+		"/v1/sessions/"+url.PathEscape(sessionID)+"/navigate", navigationRequest{URL: target})
+	if err != nil {
+		return Navigation{}, err
+	}
+	var navigation Navigation
+	if err := decodeStrict(raw, &navigation); err != nil {
+		return Navigation{}, err
+	}
+	if err := ValidateNavigationURL(navigation.URL); err != nil {
+		return Navigation{}, fmt.Errorf("%w: invalid final URL", ErrProtocol)
+	}
+	if navigation.Status < 0 || navigation.Status > 599 {
+		return Navigation{}, fmt.Errorf("%w: invalid navigation status", ErrProtocol)
+	}
+	return navigation, nil
+}
+
 func (c *Client) do(ctx context.Context, method, path string, body any) ([]byte, error) {
 	var reader io.Reader
 	if body != nil {

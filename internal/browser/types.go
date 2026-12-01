@@ -24,6 +24,7 @@ const (
 	MaxTokenBytes       = 256
 	MaxPolicyRevision   = 1_000_000_000
 	MinPolicyRevision   = 1
+	MaxURLBytes         = 2048
 	LoopbackIPv4Address = "127.0.0.1"
 	LoopbackIPv6Address = "::1"
 )
@@ -91,4 +92,12 @@ type Session struct {
 	ScopeHash      string    `json:"scope_hash"`
 	PolicyRevision int64     `json:"policy_revision"`
 	CreatedAt      time.Time `json:"created_at"`
+}
+
+// Navigation is the secret-free outcome of one top-level navigation. The URL is
+// the final URL after redirects; cookies, headers, and bodies never cross the
+// wire.
+type Navigation struct {
+	URL    string `json:"url"`
+	Status int    `json:"status"`
 }

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from .protocol import Session
+from .protocol import Navigation, Session
 
 
 class DriverUnavailable(Exception):
@@ -26,12 +26,18 @@ class Driver(Protocol):
     def open(self, session: Session) -> None:
         ...
 
+    def navigate(self, session_id: str, url: str) -> Navigation:
+        ...
+
     def close(self, session_id: str) -> None:
+        ...
+
+    def shutdown(self) -> None:
         ...
 
 
 class UnavailableDriver:
-    """Default fail-closed driver used until Playwright is integrated."""
+    """Default fail-closed driver used until Playwright is explicitly enabled."""
 
     name = "playwright"
     browser = "chromium"
@@ -40,7 +46,13 @@ class UnavailableDriver:
         return False
 
     def open(self, session: Session) -> None:
-        raise DriverUnavailable("Playwright driver is not integrated yet")
+        raise DriverUnavailable("the Playwright driver is not enabled")
+
+    def navigate(self, session_id: str, url: str) -> Navigation:
+        raise DriverUnavailable("the Playwright driver is not enabled")
 
     def close(self, session_id: str) -> None:
+        return None
+
+    def shutdown(self) -> None:
         return None

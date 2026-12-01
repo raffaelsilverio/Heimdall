@@ -5,7 +5,9 @@ import unittest
 from heimdall_browser.protocol import (
     ValidationError,
     decode_json,
+    parse_navigation_request,
     parse_session_request,
+    validate_navigation_url,
 )
 
 SCOPE_HASH = "a" * 64
@@ -65,6 +67,50 @@ class ParseSessionRequestTests(unittest.TestCase):
                 body["policy_revision"] = value
                 with self.assertRaises(ValidationError):
                     parse_session_request(body)
+
+
+class ParseNavigationRequestTests(unittest.TestCase):
+    def test_accepts_http_and_https_targets(self) -> None:
+        for url in (
+            "https://app.example.test/path?query=1#section",
+            "http://127.0.0.1:8080/",
+            "https://xn--bcher-kva.example/",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(parse_navigation_request({"url": url}), url)
+
+    def test_rejects_wrong_shape(self) -> None:
+        for payload in (
+            [],
+            "url",
+            {},
+            {"url": "https://example.test", "extra": True},
+            {"target": "https://example.test"},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValidationError):
+                    parse_navigation_request(payload)
+
+    def test_rejects_unsafe_urls(self) -> None:
+        for url in (
+            "",
+            "https://example.test/" + "a" * 2100,
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,hi",
+            "//example.test",
+            "https://",
+            "https://user:pass@example.test/",
+            "https://example.test:99999/",
+            "https://example.test/ has space",
+            "https://example.test\\@evil.test/",
+            "https://example.test/\n",
+            "ftp://example.test/",
+            12,
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(ValidationError):
+                    validate_navigation_url(url)
 
 
 class DecodeJSONTests(unittest.TestCase):

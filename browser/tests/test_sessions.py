@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime, timezone
 
 from heimdall_browser.driver import DriverUnavailable
-from heimdall_browser.protocol import Session, SessionRequest
+from heimdall_browser.protocol import Navigation, Session, SessionRequest
 from heimdall_browser.sessions import (
     DriverFailure,
     DriverUnavailableError,
@@ -27,8 +27,11 @@ class FakeDriver:
         self.is_available = True
         self.opened: list[str] = []
         self.closed: list[str] = []
+        self.shutdown_calls = 0
         self.fail_open = False
         self.fail_close = False
+        self.fail_navigate = False
+        self.navigations: list[tuple[str, str]] = []
 
     def available(self) -> bool:
         return self.is_available
@@ -38,10 +41,19 @@ class FakeDriver:
             raise RuntimeError("open failed")
         self.opened.append(session.session_id)
 
+    def navigate(self, session_id: str, url: str) -> Navigation:
+        if self.fail_navigate:
+            raise RuntimeError("navigate failed")
+        self.navigations.append((session_id, url))
+        return Navigation(url=url, status=200)
+
     def close(self, session_id: str) -> None:
         if self.fail_close:
             raise RuntimeError("close failed")
         self.closed.append(session_id)
+
+    def shutdown(self) -> None:
+        self.shutdown_calls += 1
 
 
 def request(program: str = "program-1", account: str = "account-1") -> SessionRequest:
@@ -112,14 +124,48 @@ class SessionManagerTests(unittest.TestCase):
         with self.assertRaises(SessionNotFound):
             manager.close(session.session_id)
 
+    def test_navigation_requires_a_live_session(self) -> None:
+        manager, driver = self.manager()
+        session = manager.open(request())
+        navigation = manager.navigate(session.session_id, "https://app.example.test/")
+        self.assertEqual(navigation.url, "https://app.example.test/")
+        self.assertEqual(navigation.status, 200)
+        self.assertEqual(
+            driver.navigations, [(session.session_id, "https://app.example.test/")]
+        )
+        manager.close(session.session_id)
+        with self.assertRaises(SessionNotFound):
+            manager.navigate(session.session_id, "https://app.example.test/")
+
+    def test_navigation_driver_failures_are_reported_safely(self) -> None:
+        manager, driver = self.manager()
+        session = manager.open(request())
+        driver.fail_navigate = True
+        with self.assertRaises(DriverFailure):
+            manager.navigate(session.session_id, "https://app.example.test/")
+
+        manager.close_all()
+        with self.assertRaises(DriverUnavailableError):
+            manager.navigate(session.session_id, "https://app.example.test/")
+
+    def test_navigation_rejects_unknown_session(self) -> None:
+        manager, _ = self.manager()
+        with self.assertRaises(SessionNotFound):
+            manager.navigate(
+                "00000000-0000-4000-8000-000000000000", "https://app.example.test/"
+            )
+
     def test_close_all_releases_sessions(self) -> None:
         manager, driver = self.manager()
         first = manager.open(request("program-1", "account-1"))
         second = manager.open(request("program-2", "account-2"))
         manager.close_all()
         self.assertCountEqual(driver.closed, [first.session_id, second.session_id])
+        self.assertEqual(driver.shutdown_calls, 1)
         with self.assertRaises(SessionNotFound):
             manager.get(first.session_id)
+        with self.assertRaises(DriverUnavailableError):
+            manager.open(request("program-3", "account-3"))
 
     def test_rejects_invalid_session_limits(self) -> None:
         for value in (0, 33):
@@ -142,6 +188,8 @@ class UnavailableDriverTests(unittest.TestCase):
                     created_at=NOW,
                 )
             )
+        with self.assertRaises(DriverUnavailable):
+            driver.navigate(str(uuid.uuid4()), "https://app.example.test/")
 
 
 if __name__ == "__main__":

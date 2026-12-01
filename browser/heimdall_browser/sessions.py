@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from typing import Callable, Dict
 
 from .driver import Driver, DriverUnavailable
-from .protocol import PROTOCOL_VERSION, Session, SessionRequest
+from .protocol import PROTOCOL_VERSION, Navigation, Session, SessionRequest
 
 MIN_SESSIONS = 1
 MAX_SESSIONS = 32
@@ -71,6 +71,10 @@ class SessionManager:
         self._clock = clock
         self._lock = threading.Lock()
         self._sessions: Dict[str, Session] = {}
+        # Pairs are reserved while the driver creates a context so two
+        # concurrent requests cannot claim the same (program, account).
+        self._reserved: set[tuple[str, str]] = set()
+        self._closed = False
 
     def health(self) -> dict[str, object]:
         return {
@@ -83,9 +87,12 @@ class SessionManager:
         }
 
     def open(self, request: SessionRequest) -> Session:
+        if not self._driver.available():
+            raise DriverUnavailableError("browser driver is unavailable")
+        pair = (request.program_id, request.test_account_id)
         with self._lock:
-            if not self._driver.available():
-                raise DriverUnavailableError("browser driver is unavailable")
+            if self._closed:
+                raise DriverUnavailableError("the browser worker is shutting down")
             for existing in self._sessions.values():
                 if (
                     existing.request.program_id == request.program_id
@@ -94,21 +101,40 @@ class SessionManager:
                     raise SessionExists(
                         "a session already exists for this program and test account"
                     )
-            if len(self._sessions) >= self._max_sessions:
+            if pair in self._reserved:
+                raise SessionExists(
+                    "a session already exists for this program and test account"
+                )
+            if len(self._sessions) + len(self._reserved) >= self._max_sessions:
                 raise SessionLimitReached("the browser worker session limit was reached")
             session = Session(
                 session_id=str(uuid.uuid4()),
                 request=request,
                 created_at=self._clock(),
             )
+            self._reserved.add(pair)
+        try:
+            self._driver.open(session)
+        except DriverUnavailable as exc:
+            with self._lock:
+                self._reserved.discard(pair)
+            raise DriverUnavailableError(str(exc)) from exc
+        except Exception as exc:  # pragma: no cover - re-raised with a safe code
+            with self._lock:
+                self._reserved.discard(pair)
+            raise DriverFailure("the browser driver could not open the session") from exc
+        with self._lock:
+            self._reserved.discard(pair)
+            closed = self._closed
+            if not closed:
+                self._sessions[session.session_id] = session
+        if closed:
             try:
-                self._driver.open(session)
-            except DriverUnavailable as exc:
-                raise DriverUnavailableError(str(exc)) from exc
-            except Exception as exc:  # pragma: no cover - re-raised with a safe code
-                raise DriverFailure("the browser driver could not open the session") from exc
-            self._sessions[session.session_id] = session
-            return session
+                self._driver.close(session.session_id)
+            except Exception:
+                pass
+            raise DriverUnavailableError("the browser worker is shutting down")
+        return session
 
     def get(self, session_id: str) -> Session:
         with self._lock:
@@ -116,6 +142,21 @@ class SessionManager:
             if session is None:
                 raise SessionNotFound("session not found")
             return session
+
+    def navigate(self, session_id: str, url: str) -> Navigation:
+        with self._lock:
+            if self._closed:
+                raise DriverUnavailableError("the browser worker is shutting down")
+            if session_id not in self._sessions:
+                raise SessionNotFound("session not found")
+        try:
+            return self._driver.navigate(session_id, url)
+        except DriverUnavailable as exc:
+            raise DriverUnavailableError(str(exc)) from exc
+        except SessionError:
+            raise
+        except Exception as exc:  # pragma: no cover - re-raised with a safe code
+            raise DriverFailure("the browser driver could not navigate") from exc
 
     def close(self, session_id: str) -> None:
         with self._lock:
@@ -130,9 +171,17 @@ class SessionManager:
 
     def close_all(self) -> None:
         with self._lock:
-            for session_id in list(self._sessions):
-                try:
-                    self._driver.close(session_id)
-                except Exception:
-                    pass
-                del self._sessions[session_id]
+            self._closed = True
+            session_ids = list(self._sessions)
+            self._sessions.clear()
+        for session_id in session_ids:
+            try:
+                self._driver.close(session_id)
+            except Exception:
+                pass
+        shutdown = getattr(self._driver, "shutdown", None)
+        if callable(shutdown):
+            try:
+                shutdown()
+            except Exception:
+                pass

@@ -5,7 +5,7 @@ import json
 import threading
 import unittest
 
-from heimdall_browser.protocol import PROTOCOL_VERSION
+from heimdall_browser.protocol import PROTOCOL_VERSION, Navigation
 from heimdall_browser.server import WorkerHTTPServer
 from heimdall_browser.sessions import SessionManager
 
@@ -17,11 +17,18 @@ class FakeDriver:
     name = "fake"
     browser = "chromium"
 
+    def __init__(self) -> None:
+        self.navigations: list[tuple[str, str]] = []
+
     def available(self) -> bool:
         return True
 
     def open(self, session: object) -> None:
         return None
+
+    def navigate(self, session_id: str, url: str) -> Navigation:
+        self.navigations.append((session_id, url))
+        return Navigation(url=url, status=200)
 
     def close(self, session_id: str) -> None:
         return None
@@ -29,7 +36,8 @@ class FakeDriver:
 
 class WorkerServerTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.manager = SessionManager(FakeDriver())
+        self.driver = FakeDriver()
+        self.manager = SessionManager(self.driver)
         self.server = WorkerHTTPServer(("127.0.0.1", 0), self.manager, TOKEN)
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self.thread.start()
@@ -90,6 +98,16 @@ class WorkerServerTests(unittest.TestCase):
         self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
         self.assertNotIn(TOKEN.encode(), payload)
 
+    def test_access_log_contains_route_and_status_only(self) -> None:
+        with self.assertLogs("heimdall_browser", level="INFO") as captured:
+            status, _, payload = self.call("GET", "/healthz")
+        self.assertEqual(status, 200, payload)
+        joined = "\n".join(captured.output)
+        self.assertIn("route=health", joined)
+        self.assertIn("status=200", joined)
+        self.assertNotIn("/healthz", joined)
+        self.assertNotIn(TOKEN, joined)
+
     def test_session_lifecycle_never_returns_secrets(self) -> None:
         session = self.open_session()
         self.assertEqual(session["program_id"], "program-1")
@@ -107,6 +125,35 @@ class WorkerServerTests(unittest.TestCase):
         self.assertEqual(status, 204, payload)
         status, _, payload = self.call("GET", f"/v1/sessions/{session['session_id']}")
         self.assertEqual(status, 404, payload)
+
+    def test_navigation_returns_only_url_and_status(self) -> None:
+        session = self.open_session()
+        target = "https://app.example.test/dashboard?tab=1"
+        body = json.dumps({"url": target}).encode()
+        status, headers, payload = self.call(
+            "POST", f"/v1/sessions/{session['session_id']}/navigate", body
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(json.loads(payload), {"url": target, "status": 200})
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        self.assertEqual(self.driver.navigations, [(session["session_id"], target)])
+        for forbidden in ("cookie", "token", "authorization", "storage_state"):
+            self.assertNotIn(forbidden, payload.decode().lower())
+
+        status, _, payload = self.call(
+            "POST", "/v1/sessions/unknown/navigate", body
+        )
+        self.assertEqual(status, 404, payload)
+        self.assertEqual(json.loads(payload)["error"]["code"], "session_not_found")
+
+        for raw in (b"not json", b"{}", b'{"url":"file:///etc/passwd"}', b'{"url":"javascript:alert(1)"}'):
+            with self.subTest(raw=raw):
+                status, _, payload = self.call(
+                    "POST", f"/v1/sessions/{session['session_id']}/navigate", raw
+                )
+                self.assertEqual(status, 400, payload)
+                self.assertNotIn(b"passwd", payload)
+                self.assertNotIn(b"alert", payload)
 
     def test_duplicate_session_is_rejected(self) -> None:
         self.open_session()

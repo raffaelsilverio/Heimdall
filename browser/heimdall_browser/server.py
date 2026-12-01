@@ -21,6 +21,7 @@ from .protocol import (
     ValidationError,
     decode_json,
     error_payload,
+    parse_navigation_request,
     parse_session_request,
 )
 from .sessions import SessionError, SessionManager
@@ -95,25 +96,34 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         route = "unknown"
         try:
             self._authenticate()
-            route, session_id = self._route()
+            route, session_id, action = self._route()
             if method == "GET" and route == "health":
-                self._respond(HTTPStatus.OK, self.worker.manager.health())
+                self._respond(HTTPStatus.OK, self.worker.manager.health(), route)
                 return
             if method == "POST" and route == "sessions":
                 payload = decode_json(self._read_body())
                 session = self.worker.manager.open(parse_session_request(payload))
-                self._respond(HTTPStatus.CREATED, session.to_dict())
+                self._respond(HTTPStatus.CREATED, session.to_dict(), route)
                 return
             if method == "GET" and route == "session":
-                self._respond(HTTPStatus.OK, self.worker.manager.get(session_id).to_dict())
+                self._respond(
+                    HTTPStatus.OK, self.worker.manager.get(session_id).to_dict(), route
+                )
+                return
+            if method == "POST" and route == "session" and action == "navigate":
+                payload = decode_json(self._read_body())
+                target = parse_navigation_request(payload)
+                navigation = self.worker.manager.navigate(session_id, target)
+                self._respond(HTTPStatus.OK, navigation.to_dict(), route)
                 return
             if method == "DELETE" and route == "session":
                 self.worker.manager.close(session_id)
-                self._respond(HTTPStatus.NO_CONTENT, None)
+                self._respond(HTTPStatus.NO_CONTENT, None, route)
                 return
             self._respond(
                 HTTPStatus.METHOD_NOT_ALLOWED,
                 error_payload("method_not_allowed", "method not allowed for this route"),
+                route,
             )
         except ValidationError as exc:
             self._respond(HTTPStatus.BAD_REQUEST, error_payload(exc.code, str(exc)), route)
@@ -156,20 +166,21 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(provided, self.worker.token.encode("ascii")):
             raise _Unauthorized
 
-    def _route(self) -> tuple[str, str]:
+    def _route(self) -> tuple[str, str, str]:
         parts = urlsplit(self.path)
         if parts.query or parts.fragment:
             raise _NotFound
         if parts.path == "/healthz":
-            return "health", ""
+            return "health", "", ""
         if parts.path == "/v1/sessions":
-            return "sessions", ""
+            return "sessions", "", ""
         prefix = "/v1/sessions/"
         if parts.path.startswith(prefix):
-            session_id = parts.path[len(prefix) :]
-            if not session_id or "/" in session_id:
-                raise _NotFound
-            return "session", session_id
+            segments = parts.path[len(prefix) :].split("/")
+            if len(segments) == 1 and segments[0]:
+                return "session", segments[0], ""
+            if len(segments) == 2 and segments[0] and segments[1] == "navigate":
+                return "session", segments[0], "navigate"
         raise _NotFound
 
     def _read_body(self) -> bytes:

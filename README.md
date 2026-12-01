@@ -355,25 +355,52 @@ Use `--content-stdin` instead of `--content` for sensitive notes so their body d
 
 The browser automation boundary is a separate Python worker that must bind
 `127.0.0.1` and authenticate every request with `HEIMDALL_BROWSER_TOKEN`:
-
 ```sh
 cd browser
 export HEIMDALL_BROWSER_TOKEN="$(openssl rand -hex 32)"
-python3 -m heimdall_browser --port 8090 --max-sessions 8
+python3 -m heimdall_browser --port 8090 --max-sessions 8          # fail closed
+python3 -m heimdall_browser --driver playwright --port 8090       # real Chromium
 
 heimdall browser health --url http://127.0.0.1:8090 [--json]
+
+heimdall browser session open --program <program-id> --account <test-account-id>
+heimdall browser session list [program-id] [--json]
+heimdall browser session navigate <session-id> --target <url> [--json]
+heimdall browser session close <session-id> [--force]
 ```
 
-The worker protocol carries only session metadata: program id, test account id,
-scope hash, policy revision, and timestamps. It never returns or logs cookies,
-tokens, storage state, or credentials; it rejects non-loopback bindings, query
-strings, duplicate JSON keys, chunked bodies, oversized bodies, and unknown
-fields. One live session exists per (program, test account) pair, and the worker
-caps concurrent sessions. Playwright/Chromium is not integrated yet, so the
-default driver fails closed with `driver_unavailable`; the Go client refuses
-non-loopback URLs, does not follow redirects, and verifies that the worker echoes
-the exact requested identity. `browser/README.md` documents the protocol and its
-security invariants.
+Opening a session is refused unless the program is active and unexpired, its
+stored scope hash still matches the scope, the test account is registered and
+authorized under the program's data-access policy, no other open session exists
+for that pair, and the global kill switch is released. The core checks all of
+this before it calls the worker. Only secret-free metadata (program, account,
+scope hash, policy revision, timestamps) is persisted in `browser_sessions`; the
+worker never receives or returns cookies or credentials. Closing is always
+allowed, including while the kill switch is engaged. `--force` marks a row closed
+without contacting the worker, for cleanup after a worker crash.
+
+`browser session navigate` revalidates the kill switch, the open session, the
+active program, the stored scope hash, the data-access revision, and the test
+account before it sends the target to the worker; the target must be inside the
+program's active scope. The worker applies a fixed navigation timeout and
+returns only the final URL and status. If a redirect finishes outside the
+authorized scope, the command closes both the worker context and the recorded
+session and fails.
+
+The worker protocol carries only session metadata (program id, test account id,
+scope hash, policy revision, timestamps) and navigation outcomes (final URL and
+status). It never returns or logs cookies, tokens, storage state, or credentials;
+it rejects non-loopback bindings, query strings, duplicate JSON keys, chunked
+bodies, oversized bodies, and unknown fields. One live session exists per
+(program, test account) pair, and the worker caps concurrent sessions. The
+Playwright/Chromium driver is opt-in: the default worker still fails closed with
+`driver_unavailable`. When enabled, every session gets a fresh browser context
+with fixed, containment-first options (downloads disabled, no permissions, no
+`storage_state` from the wire, OS sandbox kept on); all browser calls run on one
+owner thread. The suite and `make check` never import Playwright or launch a
+browser. The Go client refuses non-loopback URLs, does not follow redirects, and
+verifies that the worker echoes the exact requested identity.
+`browser/README.md` documents the protocol and its security invariants.
 
 ## Current scope
 
