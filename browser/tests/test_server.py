@@ -11,6 +11,10 @@ from heimdall_browser.sessions import SessionManager
 
 SCOPE_HASH = "c" * 64
 TOKEN = "t" * 40
+PROFILE = {
+    "user_agent": "HeimdallTest/1.0",
+    "headers": [{"name": "X-Heimdall-Program", "value": "program-1"}],
+}
 
 
 class FakeDriver:
@@ -78,6 +82,7 @@ class WorkerServerTests(unittest.TestCase):
                 "test_account_id": account,
                 "scope_hash": SCOPE_HASH,
                 "policy_revision": 4,
+                "request_profile": PROFILE,
             }
         ).encode()
         status, _, payload = self.call("POST", "/v1/sessions", body)
@@ -163,6 +168,7 @@ class WorkerServerTests(unittest.TestCase):
                 "test_account_id": "account-1",
                 "scope_hash": SCOPE_HASH,
                 "policy_revision": 4,
+                "request_profile": PROFILE,
             }
         ).encode()
         status, _, payload = self.call("POST", "/v1/sessions", body)
@@ -170,17 +176,31 @@ class WorkerServerTests(unittest.TestCase):
         self.assertEqual(json.loads(payload)["error"]["code"], "session_exists")
 
     def test_rejects_malformed_bodies(self) -> None:
+        reserved_header = json.dumps(
+            {
+                "program_id": "program-1",
+                "test_account_id": "account-1",
+                "scope_hash": SCOPE_HASH,
+                "policy_revision": 4,
+                "request_profile": {
+                    "user_agent": "HeimdallTest/1.0",
+                    "headers": [{"name": "Authorization", "value": "smuggled-secret"}],
+                },
+            }
+        ).encode()
         cases = [
             b"not json",
             b'{"program_id":"p","program_id":"q"}',
             b'{"program_id":"p"}',
             b'{"program_id":"program-1","test_account_id":"account-1","scope_hash":"short","policy_revision":1}',
+            reserved_header,
         ]
         for raw in cases:
             with self.subTest(raw=raw):
                 status, _, payload = self.call("POST", "/v1/sessions", raw)
                 self.assertEqual(status, 400, payload)
                 self.assertEqual(json.loads(payload)["error"]["code"], "invalid_request")
+                self.assertNotIn(b"smuggled-secret", payload)
 
     def test_rejects_oversized_and_chunked_bodies(self) -> None:
         status, _, payload = self.call(

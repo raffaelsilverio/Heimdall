@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/raffaelsilverio/Heimdall/internal/assessment"
 )
 
 // ProtocolVersion is the only worker protocol version accepted by this client.
@@ -75,12 +77,17 @@ type Health struct {
 }
 
 // SessionRequest binds one isolated browser session to a program, test account,
-// scope snapshot, and policy revision.
+// scope snapshot, data-access revision, and the mandatory request profile.
+//
+// Profile values are sent to the worker only. They are never returned in session
+// metadata, never logged, and never persisted by this package. The client builds
+// a separate wire body so the internal profile revision is never transmitted.
 type SessionRequest struct {
-	ProgramID      string `json:"program_id"`
-	TestAccountID  string `json:"test_account_id"`
-	ScopeHash      string `json:"scope_hash"`
-	PolicyRevision int64  `json:"policy_revision"`
+	ProgramID      string                    `json:"program_id"`
+	TestAccountID  string                    `json:"test_account_id"`
+	ScopeHash      string                    `json:"scope_hash"`
+	PolicyRevision int64                     `json:"policy_revision"`
+	Profile        assessment.RequestProfile `json:"request_profile"`
 }
 
 // Session is the metadata the worker returns. It intentionally has no cookie,

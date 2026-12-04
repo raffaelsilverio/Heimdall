@@ -5,7 +5,12 @@ import uuid
 from datetime import datetime, timezone
 
 from heimdall_browser.driver import DriverUnavailable
-from heimdall_browser.protocol import Navigation, Session, SessionRequest
+from heimdall_browser.protocol import (
+    Navigation,
+    RequestProfile,
+    Session,
+    SessionRequest,
+)
 from heimdall_browser.sessions import (
     DriverFailure,
     DriverUnavailableError,
@@ -17,6 +22,7 @@ from heimdall_browser.sessions import (
 
 SCOPE_HASH = "b" * 64
 NOW = datetime(2026, 11, 24, 12, 0, 0, tzinfo=timezone.utc)
+PROFILE = RequestProfile(user_agent="HeimdallTest/1.0", headers=())
 
 
 class FakeDriver:
@@ -62,6 +68,7 @@ def request(program: str = "program-1", account: str = "account-1") -> SessionRe
         test_account_id=account,
         scope_hash=SCOPE_HASH,
         policy_revision=3,
+        profile=PROFILE,
     )
 
 

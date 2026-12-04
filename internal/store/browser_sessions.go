@@ -38,10 +38,13 @@ type BrowserSession struct {
 
 // BrowserSessionAuthorization is the reviewed identity a worker session may be
 // opened for. Callers must authorize before calling the worker, never after.
+// Profile is the mandatory request identity the worker must apply; it is sent to
+// the worker but never logged or persisted by the core.
 type BrowserSessionAuthorization struct {
 	Program assessment.Program
 	Account assessment.TestAccount
 	Policy  assessment.DataAccessPolicy
+	Profile assessment.RequestProfile
 }
 
 // AuthorizeBrowserSession is the single pre-flight check for opening an
@@ -84,6 +87,10 @@ func (s *Store) AuthorizeBrowserSession(ctx context.Context, programID, accountI
 	if err != nil {
 		return BrowserSessionAuthorization{}, err
 	}
+	profile, err := loadProgramRequestProfile(ctx, tx, programID)
+	if err != nil {
+		return BrowserSessionAuthorization{}, fmt.Errorf("load request profile: %w", err)
+	}
 	var openSessions int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM browser_sessions
 		WHERE program_id = ? AND test_account_id = ? AND status = 'open'`,
@@ -96,7 +103,7 @@ func (s *Store) AuthorizeBrowserSession(ctx context.Context, programID, accountI
 	if err := tx.Commit(); err != nil {
 		return BrowserSessionAuthorization{}, fmt.Errorf("commit browser session authorization: %w", err)
 	}
-	return BrowserSessionAuthorization{Program: program, Account: account, Policy: policy}, nil
+	return BrowserSessionAuthorization{Program: program, Account: account, Policy: policy, Profile: profile}, nil
 }
 
 func loadBrowserSessionProgram(ctx context.Context, tx *sql.Tx, programID string) (assessment.Program, error) {

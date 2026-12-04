@@ -13,13 +13,48 @@ PROTOCOL_VERSION = "1"
 MAX_BODY_BYTES = 16 * 1024
 MAX_POLICY_REVISION = 1_000_000_000
 MAX_URL_BYTES = 2048
+MAX_REQUEST_HEADERS = 16
+MAX_USER_AGENT_BYTES = 256
+MAX_HEADER_NAME_BYTES = 64
+MAX_HEADER_VALUE_BYTES = 512
 
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SCOPE_HASH_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_HEADER_NAME_PATTERN = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$")
 _SESSION_KEYS = frozenset(
-    {"program_id", "test_account_id", "scope_hash", "policy_revision"}
+    {
+        "program_id",
+        "test_account_id",
+        "scope_hash",
+        "policy_revision",
+        "request_profile",
+    }
 )
+_REQUEST_PROFILE_KEYS = frozenset({"user_agent", "headers"})
+_HEADER_KEYS = frozenset({"name", "value"})
 _NAVIGATION_KEYS = frozenset({"url"})
+
+# Reserved exactly as in the Go core's request profile: framing and credential
+# headers stay owned by the transport, never by a program rule.
+_RESERVED_HEADERS = frozenset(
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "upgrade",
+        "trailer",
+        "te",
+        "expect",
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "user-agent",
+    }
+)
 
 
 class ValidationError(ValueError):
@@ -33,11 +68,33 @@ class ValidationError(ValueError):
 
 
 @dataclass(frozen=True)
+class RequestHeader:
+    name: str
+    value: str
+
+
+@dataclass(frozen=True)
+class RequestProfile:
+    """Mandatory program request identity applied to every browser request.
+
+    Values are sent to the browser only; they are never returned in session
+    metadata or written to logs.
+    """
+
+    user_agent: str
+    headers: tuple[RequestHeader, ...]
+
+    def header_dict(self) -> dict[str, str]:
+        return {header.name: header.value for header in self.headers}
+
+
+@dataclass(frozen=True)
 class SessionRequest:
     program_id: str
     test_account_id: str
     scope_hash: str
     policy_revision: int
+    profile: RequestProfile
 
 
 @dataclass(frozen=True)
@@ -89,7 +146,8 @@ def parse_session_request(payload: Any) -> SessionRequest:
     body = _require_object(payload)
     if set(body) != _SESSION_KEYS:
         raise ValidationError(
-            "body must contain exactly program_id, test_account_id, scope_hash, and policy_revision"
+            "body must contain exactly program_id, test_account_id, scope_hash, "
+            "policy_revision, and request_profile"
         )
     program_id = _canonical_identifier(body, "program_id")
     test_account_id = _canonical_identifier(body, "test_account_id")
@@ -110,7 +168,59 @@ def parse_session_request(payload: Any) -> SessionRequest:
         test_account_id=test_account_id,
         scope_hash=scope_hash,
         policy_revision=policy_revision,
+        profile=parse_request_profile(body.get("request_profile")),
     )
+
+
+def parse_request_profile(payload: Any) -> RequestProfile:
+    body = _require_object(payload)
+    if set(body) != _REQUEST_PROFILE_KEYS:
+        raise ValidationError("request_profile must contain exactly user_agent and headers")
+    user_agent = _printable_value(body.get("user_agent"), "user_agent", MAX_USER_AGENT_BYTES)
+    raw_headers = body.get("headers")
+    if not isinstance(raw_headers, list):
+        raise ValidationError("request_profile.headers must be a list")
+    if len(raw_headers) > MAX_REQUEST_HEADERS:
+        raise ValidationError(
+            f"request_profile.headers must contain at most {MAX_REQUEST_HEADERS} headers"
+        )
+    headers: list[RequestHeader] = []
+    seen: set[str] = set()
+    for raw_header in raw_headers:
+        header = _require_object(raw_header)
+        if set(header) != _HEADER_KEYS:
+            raise ValidationError("each request header must contain exactly name and value")
+        name = header.get("name")
+        if not isinstance(name, str) or not _HEADER_NAME_PATTERN.fullmatch(name):
+            raise ValidationError("request header name is not a valid HTTP token")
+        lowered = name.lower()
+        if lowered in _RESERVED_HEADERS:
+            raise ValidationError(
+                f"request header {name!r} is managed by the transport and cannot be configured"
+            )
+        if lowered in seen:
+            raise ValidationError(f"request header {name!r} is configured more than once")
+        seen.add(lowered)
+        value = _printable_value(
+            header.get("value"), f"request header {name!r} value", MAX_HEADER_VALUE_BYTES
+        )
+        headers.append(RequestHeader(name=name, value=value))
+    return RequestProfile(user_agent=user_agent, headers=tuple(headers))
+
+
+def _printable_value(value: Any, label: str, maximum: int) -> str:
+    if not isinstance(value, str):
+        raise ValidationError(f"{label} must be a string")
+    if not 1 <= len(value) <= maximum:
+        raise ValidationError(f"{label} must be between 1 and {maximum} bytes")
+    if value != value.strip(" "):
+        raise ValidationError(f"{label} must not have leading or trailing spaces")
+    if not value.strip(" "):
+        raise ValidationError(f"{label} must not be empty")
+    for character in value:
+        if not 0x20 <= ord(character) <= 0x7E:
+            raise ValidationError(f"{label} must contain printable ASCII bytes only")
+    return value
 
 
 def parse_navigation_request(payload: Any) -> str:

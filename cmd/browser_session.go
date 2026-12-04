@@ -81,6 +81,7 @@ func newBrowserSessionOpenCommand() *cobra.Command {
 					TestAccountID:  authorization.Account.ID,
 					ScopeHash:      authorization.Program.ScopeHash,
 					PolicyRevision: authorization.BrowserSessionPolicyRevision(),
+					Profile:        authorization.Profile,
 				})
 				if err != nil {
 					return err

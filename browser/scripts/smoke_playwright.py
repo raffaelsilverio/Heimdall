@@ -36,12 +36,21 @@ STARTUP_TIMEOUT = 45.0
 REQUEST_TIMEOUT = 15.0
 SCOPE_HASH = "e" * 64
 LOG_SECRET_MARKER = "smoke-query-marker"
+SMOKE_USER_AGENT = "HeimdallSmoke/1.0 (+https://github.com/raffaelsilverio/Heimdall)"
+SMOKE_HEADER_NAME = "X-Heimdall-Smoke"
+SMOKE_HEADER_VALUE = "profile-marker"
+OBSERVED_REQUESTS: list[dict[str, Any]] = []
+OBSERVED_LOCK = threading.Lock()
 
 
 class LocalPage(BaseHTTPRequestHandler):
     """Tiny page so navigation can be exercised without external network."""
 
     def do_GET(self) -> None:  # noqa: N802
+        with OBSERVED_LOCK:
+            OBSERVED_REQUESTS.append(
+                {"path": self.path, "headers": dict(self.headers.items())}
+            )
         body = b"<!doctype html><title>heimdall smoke</title><p>ok</p>"
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -139,6 +148,12 @@ def run_smoke(base: str, token: str, page_url: str, environment: dict[str, str])
                     "test_account_id": "smoke-account",
                     "scope_hash": SCOPE_HASH,
                     "policy_revision": 1,
+                    "request_profile": {
+                        "user_agent": SMOKE_USER_AGENT,
+                        "headers": [
+                            {"name": SMOKE_HEADER_NAME, "value": SMOKE_HEADER_VALUE}
+                        ],
+                    },
                 }
                 status, opened = call(base, token, "POST", "/v1/sessions", request)
                 if status != 201 or not isinstance(opened, dict):
@@ -168,6 +183,27 @@ def run_smoke(base: str, token: str, page_url: str, environment: dict[str, str])
                 )
                 if status != 200 or navigation != {"url": page_url, "status": 200}:
                     return fail(f"navigate returned {status}: {navigation!r}", log_path)
+
+                with OBSERVED_LOCK:
+                    observed = list(OBSERVED_REQUESTS)
+                navigation_requests = [
+                    item for item in observed if item["path"].startswith("/smoke")
+                ]
+                if not navigation_requests:
+                    return fail("the local page observed no navigation request", log_path)
+                headers = navigation_requests[0]["headers"]
+                if headers.get("User-Agent") != SMOKE_USER_AGENT:
+                    return fail(
+                        f"observed User-Agent {headers.get('User-Agent')!r}", log_path
+                    )
+                if headers.get(SMOKE_HEADER_NAME) != SMOKE_HEADER_VALUE:
+                    return fail(
+                        f"observed mandatory header {headers.get(SMOKE_HEADER_NAME)!r}",
+                        log_path,
+                    )
+                serialized_headers = json.dumps(headers).lower()
+                if "authorization" in serialized_headers or "cookie" in serialized_headers:
+                    return fail("the browser forwarded worker credentials", log_path)
 
                 status, _ = call(base, token, "DELETE", f"/v1/sessions/{session_id}")
                 if status != 204:

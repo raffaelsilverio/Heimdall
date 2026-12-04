@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/raffaelsilverio/Heimdall/internal/assessment"
 )
 
 var (
@@ -76,10 +77,11 @@ func (c *Client) Health(ctx context.Context) (Health, error) {
 
 // OpenSession creates one isolated session for a program and test account.
 func (c *Client) OpenSession(ctx context.Context, request SessionRequest) (Session, error) {
-	if err := request.validate(); err != nil {
+	wire, err := request.wire()
+	if err != nil {
 		return Session{}, err
 	}
-	raw, err := c.do(ctx, http.MethodPost, "/v1/sessions", request)
+	raw, err := c.do(ctx, http.MethodPost, "/v1/sessions", wire)
 	if err != nil {
 		return Session{}, err
 	}
@@ -91,6 +93,51 @@ func (c *Client) OpenSession(ctx context.Context, request SessionRequest) (Sessi
 		return Session{}, err
 	}
 	return session, nil
+}
+
+// sessionRequestWire is the exact JSON body the worker accepts. It is kept
+// separate from SessionRequest so the profile revision is never sent and the
+// worker never sees fields it did not ask for.
+type sessionRequestWire struct {
+	ProgramID      string             `json:"program_id"`
+	TestAccountID  string             `json:"test_account_id"`
+	ScopeHash      string             `json:"scope_hash"`
+	PolicyRevision int64              `json:"policy_revision"`
+	RequestProfile requestProfileWire `json:"request_profile"`
+}
+
+type requestProfileWire struct {
+	UserAgent string              `json:"user_agent"`
+	Headers   []requestHeaderWire `json:"headers"`
+}
+
+type requestHeaderWire struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// wire normalizes the request profile and builds the worker body. Normalization
+// rejects framing, credential and control headers before any network call, and
+// the headers slice is always non-nil so the worker never receives null.
+func (r SessionRequest) wire() (sessionRequestWire, error) {
+	if err := r.validate(); err != nil {
+		return sessionRequestWire{}, err
+	}
+	profile, err := assessment.NormalizeRequestProfile(r.Profile)
+	if err != nil {
+		return sessionRequestWire{}, fmt.Errorf("browser session request profile: %w", err)
+	}
+	headers := make([]requestHeaderWire, 0, len(profile.Headers))
+	for _, header := range profile.Headers {
+		headers = append(headers, requestHeaderWire{Name: header.Name, Value: header.Value})
+	}
+	return sessionRequestWire{
+		ProgramID:      r.ProgramID,
+		TestAccountID:  r.TestAccountID,
+		ScopeHash:      r.ScopeHash,
+		PolicyRevision: r.PolicyRevision,
+		RequestProfile: requestProfileWire{UserAgent: profile.UserAgent, Headers: headers},
+	}, nil
 }
 
 // Session returns metadata for a live session.

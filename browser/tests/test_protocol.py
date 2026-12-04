@@ -1,16 +1,26 @@
 from __future__ import annotations
 
 import unittest
+from datetime import datetime, timezone
 
 from heimdall_browser.protocol import (
+    Session,
     ValidationError,
     decode_json,
     parse_navigation_request,
+    parse_request_profile,
     parse_session_request,
     validate_navigation_url,
 )
 
 SCOPE_HASH = "a" * 64
+
+
+def valid_profile() -> dict[str, object]:
+    return {
+        "user_agent": "HeimdallTest/1.0",
+        "headers": [{"name": "X-Heimdall-Program", "value": "profile-marker"}],
+    }
 
 
 def valid_body() -> dict[str, object]:
@@ -19,6 +29,7 @@ def valid_body() -> dict[str, object]:
         "test_account_id": "account-1",
         "scope_hash": SCOPE_HASH,
         "policy_revision": 2,
+        "request_profile": valid_profile(),
     }
 
 
@@ -29,6 +40,10 @@ class ParseSessionRequestTests(unittest.TestCase):
         self.assertEqual(request.test_account_id, "account-1")
         self.assertEqual(request.scope_hash, SCOPE_HASH)
         self.assertEqual(request.policy_revision, 2)
+        self.assertEqual(request.profile.user_agent, "HeimdallTest/1.0")
+        self.assertEqual(
+            request.profile.header_dict(), {"X-Heimdall-Program": "profile-marker"}
+        )
 
     def test_rejects_non_object_and_wrong_keys(self) -> None:
         cases = [
@@ -67,6 +82,96 @@ class ParseSessionRequestTests(unittest.TestCase):
                 body["policy_revision"] = value
                 with self.assertRaises(ValidationError):
                     parse_session_request(body)
+
+
+class ParseRequestProfileTests(unittest.TestCase):
+    def test_accepts_a_normalized_profile(self) -> None:
+        profile = parse_request_profile(valid_profile())
+        self.assertEqual(profile.user_agent, "HeimdallTest/1.0")
+        self.assertEqual(profile.headers[0].name, "X-Heimdall-Program")
+
+    def test_accepts_an_empty_header_list(self) -> None:
+        profile = parse_request_profile({"user_agent": "HeimdallTest/1.0", "headers": []})
+        self.assertEqual(profile.headers, ())
+        self.assertEqual(profile.header_dict(), {})
+
+    def test_rejects_wrong_shape(self) -> None:
+        cases: list[object] = [
+            [],
+            "profile",
+            {},
+            {"user_agent": "HeimdallTest/1.0"},
+            {"user_agent": "HeimdallTest/1.0", "headers": [], "extra": True},
+            {"user_agent": "HeimdallTest/1.0", "headers": {}},
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValidationError):
+                    parse_request_profile(payload)
+
+    def test_rejects_invalid_user_agents(self) -> None:
+        for value in (
+            "",
+            " ",
+            " leading",
+            "trailing ",
+            "x" * 257,
+            "line\nbreak",
+            12,
+            None,
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError):
+                    parse_request_profile({"user_agent": value, "headers": []})
+
+    def test_accepts_internal_spaces_in_values(self) -> None:
+        profile = parse_request_profile(
+            {
+                "user_agent": "Heimdall/1.0 (+https://github.com/raffaelsilverio/Heimdall)",
+                "headers": [{"name": "X-Test", "value": "two words"}],
+            }
+        )
+        self.assertEqual(
+            profile.user_agent,
+            "Heimdall/1.0 (+https://github.com/raffaelsilverio/Heimdall)",
+        )
+        self.assertEqual(profile.headers[0].value, "two words")
+
+    def test_rejects_reserved_and_malformed_headers(self) -> None:
+        cases = [
+            [{"name": "Authorization", "value": "secret"}],
+            [{"name": "cookie", "value": "a=b"}],
+            [{"name": "User-Agent", "value": "other"}],
+            [{"name": "Host", "value": "example.test"}],
+            [{"name": "X-Test", "value": "one"}, {"name": "x-test", "value": "two"}],
+            [{"name": "Bad Header", "value": "x"}],
+            [{"name": "X-Test", "value": ""}],
+            [{"name": "X-Test", "value": "a\r\nb"}],
+            [{"name": "X-Test", "value": "x" * 513}],
+            [{"name": "X-Test", "value": "ok", "extra": True}],
+            [{"name": "X-Test"}],
+            [{"name": "X-Test", "value": "ok"}] * 17,
+        ]
+        for headers in cases:
+            with self.subTest(headers=headers):
+                with self.assertRaises(ValidationError):
+                    parse_request_profile(
+                        {"user_agent": "HeimdallTest/1.0", "headers": headers}
+                    )
+
+    def test_session_metadata_never_echoes_the_profile(self) -> None:
+        request = parse_session_request(valid_body())
+        from heimdall_browser.protocol import Session
+        from datetime import datetime, timezone
+
+        session = Session(
+            session_id="11111111-1111-4111-8111-111111111111",
+            request=request,
+            created_at=datetime(2026, 12, 2, 10, 0, 0, tzinfo=timezone.utc),
+        )
+        serialized = str(session.to_dict()).lower()
+        for forbidden in ("user_agent", "x-heimdall-program", "profile-marker"):
+            self.assertNotIn(forbidden, serialized)
 
 
 class ParseNavigationRequestTests(unittest.TestCase):

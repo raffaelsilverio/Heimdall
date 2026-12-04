@@ -31,7 +31,8 @@ func TestBrowserSessionAuthorizationFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	if authorization.Program.ID != program.ID || authorization.Account.ID != account.ID ||
-		authorization.BrowserSessionPolicyRevision() != 1 {
+		authorization.BrowserSessionPolicyRevision() != 1 ||
+		authorization.Profile.UserAgent != assessment.DefaultRequestUserAgent {
 		t.Fatalf("unexpected authorization: %+v", authorization)
 	}
 

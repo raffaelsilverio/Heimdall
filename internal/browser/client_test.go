@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/raffaelsilverio/Heimdall/internal/assessment"
 )
 
 const testToken = "0123456789abcdef0123456789abcdef"
@@ -60,6 +62,12 @@ func testRequest() SessionRequest {
 		TestAccountID:  session.TestAccountID,
 		ScopeHash:      session.ScopeHash,
 		PolicyRevision: session.PolicyRevision,
+		Profile: assessment.RequestProfile{
+			UserAgent: "HeimdallTest/1.0",
+			Headers: []assessment.RequestHeader{
+				{Name: "X-Heimdall-Program", Value: "profile-marker"},
+			},
+		},
 	}
 }
 
@@ -170,13 +178,31 @@ func TestClientSessionLifecycle(t *testing.T) {
 		created.PolicyRevision != session.PolicyRevision || !created.CreatedAt.Equal(session.CreatedAt) {
 		t.Fatalf("created session = %+v, want %+v", created, session)
 	}
-	if len(createdBody) != 4 {
-		t.Fatalf("request body keys = %v, want only the four identity fields", createdBody)
+	if len(createdBody) != 5 {
+		t.Fatalf("request body keys = %v, want the identity fields and request_profile", createdBody)
 	}
-	for _, field := range []string{"program_id", "test_account_id", "scope_hash", "policy_revision"} {
+	for _, field := range []string{"program_id", "test_account_id", "scope_hash", "policy_revision", "request_profile"} {
 		if _, ok := createdBody[field]; !ok {
 			t.Fatalf("request body omitted %s", field)
 		}
+	}
+	profile, ok := createdBody["request_profile"].(map[string]any)
+	if !ok {
+		t.Fatalf("request_profile = %T, want an object", createdBody["request_profile"])
+	}
+	if profile["user_agent"] != "HeimdallTest/1.0" {
+		t.Fatalf("request_profile user_agent = %v", profile["user_agent"])
+	}
+	if _, ok := profile["revision"]; ok {
+		t.Fatal("request body leaked the internal profile revision")
+	}
+	headers, ok := profile["headers"].([]any)
+	if !ok || len(headers) != 1 {
+		t.Fatalf("request_profile headers = %v", profile["headers"])
+	}
+	header, ok := headers[0].(map[string]any)
+	if !ok || header["name"] != "X-Heimdall-Program" || header["value"] != "profile-marker" {
+		t.Fatalf("request_profile header = %v", headers[0])
 	}
 
 	fetched, err := client.Session(context.Background(), testSessionID)
@@ -185,6 +211,48 @@ func TestClientSessionLifecycle(t *testing.T) {
 	}
 	if err := client.CloseSession(context.Background(), testSessionID); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestClientNormalizesTheRequestProfileBeforeSending(t *testing.T) {
+	var body map[string]any
+	client := newTestClient(t, func(response http.ResponseWriter, request *http.Request) {
+		requireAuthorization(t, request)
+		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+			t.Errorf("decode request body: %v", err)
+		}
+		response.WriteHeader(http.StatusCreated)
+		writeJSON(t, response, testSession())
+	})
+	request := testRequest()
+	request.Profile = assessment.RequestProfile{
+		UserAgent: "  HeimdallTest/1.0  ",
+		Headers: []assessment.RequestHeader{
+			{Name: "x-zeta", Value: "z"},
+			{Name: "X-Alpha", Value: " a "},
+		},
+	}
+	if _, err := client.OpenSession(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	profile, ok := body["request_profile"].(map[string]any)
+	if !ok {
+		t.Fatalf("request_profile = %v", body["request_profile"])
+	}
+	if profile["user_agent"] != "HeimdallTest/1.0" {
+		t.Fatalf("user agent = %v", profile["user_agent"])
+	}
+	headers, ok := profile["headers"].([]any)
+	if !ok || len(headers) != 2 {
+		t.Fatalf("headers = %v", profile["headers"])
+	}
+	first, _ := headers[0].(map[string]any)
+	second, _ := headers[1].(map[string]any)
+	if first["name"] != "X-Alpha" || first["value"] != "a" {
+		t.Fatalf("first header = %v", first)
+	}
+	if second["name"] != "X-Zeta" || second["value"] != "z" {
+		t.Fatalf("second header = %v", second)
 	}
 }
 
@@ -280,13 +348,26 @@ func TestClientValidatesRequestsBeforeNetwork(t *testing.T) {
 	client := newTestClient(t, func(http.ResponseWriter, *http.Request) {
 		t.Error("invalid request reached the worker")
 	})
+	valid := testRequest()
 	invalid := []SessionRequest{
-		{ProgramID: "", TestAccountID: "account-1", ScopeHash: strings.Repeat("a", 64), PolicyRevision: 1},
-		{ProgramID: "program 1", TestAccountID: "account-1", ScopeHash: strings.Repeat("a", 64), PolicyRevision: 1},
-		{ProgramID: "program-1", TestAccountID: "../account", ScopeHash: strings.Repeat("a", 64), PolicyRevision: 1},
-		{ProgramID: "program-1", TestAccountID: "account-1", ScopeHash: strings.Repeat("A", 64), PolicyRevision: 1},
-		{ProgramID: "program-1", TestAccountID: "account-1", ScopeHash: strings.Repeat("a", 64), PolicyRevision: 0},
+		{ProgramID: "", TestAccountID: "account-1", ScopeHash: strings.Repeat("a", 64), PolicyRevision: 1, Profile: valid.Profile},
+		{ProgramID: "program 1", TestAccountID: "account-1", ScopeHash: strings.Repeat("a", 64), PolicyRevision: 1, Profile: valid.Profile},
+		{ProgramID: "program-1", TestAccountID: "../account", ScopeHash: strings.Repeat("a", 64), PolicyRevision: 1, Profile: valid.Profile},
+		{ProgramID: "program-1", TestAccountID: "account-1", ScopeHash: strings.Repeat("A", 64), PolicyRevision: 1, Profile: valid.Profile},
+		{ProgramID: "program-1", TestAccountID: "account-1", ScopeHash: strings.Repeat("a", 64), PolicyRevision: 0, Profile: valid.Profile},
 	}
+	withProfile := func(profile assessment.RequestProfile) SessionRequest {
+		request := valid
+		request.Profile = profile
+		return request
+	}
+	invalid = append(invalid,
+		withProfile(assessment.RequestProfile{UserAgent: "HeimdallTest/1.0", Headers: []assessment.RequestHeader{{Name: "Authorization", Value: "secret"}}}),
+		withProfile(assessment.RequestProfile{UserAgent: "HeimdallTest/1.0", Headers: []assessment.RequestHeader{{Name: "X-Test", Value: "a"}, {Name: "x-test", Value: "b"}}}),
+		withProfile(assessment.RequestProfile{UserAgent: "HeimdallTest/1.0", Headers: []assessment.RequestHeader{{Name: "X-Test", Value: "a\nb"}}}),
+		withProfile(assessment.RequestProfile{UserAgent: "HeimdallTest/1.0", Headers: []assessment.RequestHeader{{Name: "X-Test", Value: "café"}}}),
+		withProfile(assessment.RequestProfile{UserAgent: strings.Repeat("a", assessment.MaxRequestUserAgentBytes+1)}),
+	)
 	for _, request := range invalid {
 		if _, err := client.OpenSession(context.Background(), request); err == nil {
 			t.Fatalf("invalid request was sent: %+v", request)

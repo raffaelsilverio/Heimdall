@@ -126,7 +126,12 @@ class ChromiumRuntime:
             raise DriverUnavailable("the browser runtime is not started")
         if session.session_id in self._contexts:
             raise DriverUnavailable("a browser context already exists for this session")
-        context = self._browser.new_context(**CONTEXT_OPTIONS)
+        profile = session.request.profile
+        options = dict(CONTEXT_OPTIONS)
+        options["user_agent"] = profile.user_agent
+        if profile.headers:
+            options["extra_http_headers"] = profile.header_dict()
+        context = self._browser.new_context(**options)
         try:
             page = context.new_page()
         except Exception:

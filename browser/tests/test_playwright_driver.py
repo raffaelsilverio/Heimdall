@@ -15,11 +15,21 @@ from heimdall_browser.playwright_driver import (
     PlaywrightDriver,
     build_driver,
 )
-from heimdall_browser.protocol import Navigation, Session, SessionRequest
+from heimdall_browser.protocol import (
+    Navigation,
+    RequestHeader,
+    RequestProfile,
+    Session,
+    SessionRequest,
+)
 from heimdall_browser.sessions import SessionManager
 
 SCOPE_HASH = "d" * 64
 NOW = datetime(2026, 11, 24, 12, 0, 0, tzinfo=timezone.utc)
+PROFILE = RequestProfile(
+    user_agent="HeimdallTest/1.0",
+    headers=(RequestHeader(name="X-Heimdall-Program", value="program-1"),),
+)
 
 
 class FakeRuntime:
@@ -133,6 +143,7 @@ def request(program: str = "program-1", account: str = "account-1") -> SessionRe
         test_account_id=account,
         scope_hash=SCOPE_HASH,
         policy_revision=5,
+        profile=PROFILE,
     )
 
 
@@ -323,7 +334,10 @@ class ChromiumRuntimeTests(unittest.TestCase):
         runtime._browser = browser  # type: ignore[assignment]
         current = session()
         runtime.new_context(current)
-        self.assertEqual(browser.options, [CONTEXT_OPTIONS])
+        expected = dict(CONTEXT_OPTIONS)
+        expected["user_agent"] = PROFILE.user_agent
+        expected["extra_http_headers"] = PROFILE.header_dict()
+        self.assertEqual(browser.options, [expected])
         context = browser.contexts[0]
         self.assertEqual(len(context.pages), 1)
         target = "https://app.example.test/dashboard"
@@ -341,6 +355,27 @@ class ChromiumRuntimeTests(unittest.TestCase):
             runtime.navigate(current.session_id, target)
         runtime.stop()
         self.assertTrue(browser.closed)
+
+    def test_context_without_extra_headers_omits_the_header_option(self) -> None:
+        runtime = ChromiumRuntime()
+        browser = FakeBrowser()
+        runtime._browser = browser  # type: ignore[assignment]
+        current = Session(
+            session_id=str(uuid.uuid4()),
+            request=SessionRequest(
+                program_id="program-1",
+                test_account_id="account-1",
+                scope_hash=SCOPE_HASH,
+                policy_revision=5,
+                profile=RequestProfile(user_agent="HeimdallTest/1.0", headers=()),
+            ),
+            created_at=NOW,
+        )
+        runtime.new_context(current)
+        options = browser.options[0]
+        self.assertEqual(options["user_agent"], "HeimdallTest/1.0")
+        self.assertNotIn("extra_http_headers", options)
+        runtime.stop()
 
     def test_navigation_requires_a_started_context(self) -> None:
         with self.assertRaises(DriverUnavailable):

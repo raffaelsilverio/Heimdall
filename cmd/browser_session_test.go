@@ -196,6 +196,9 @@ func TestBrowserSessionCommandsOpenListAndClose(t *testing.T) {
 	if lastOpen.ScopeHash != opened.ScopeHash || lastOpen.PolicyRevision != opened.PolicyRevision {
 		t.Fatalf("worker request did not bind the authorized scope/policy: %+v", lastOpen)
 	}
+	if lastOpen.Profile.UserAgent != assessment.DefaultRequestUserAgent || len(lastOpen.Profile.Headers) != 0 {
+		t.Fatalf("worker request did not carry the default request profile: %+v", lastOpen.Profile)
+	}
 
 	if _, err := executeCommandInput(t, home, "", "browser", "session", "open",
 		"--program", programID, "--account", accountID, "--url", stub.server.URL); err == nil ||
