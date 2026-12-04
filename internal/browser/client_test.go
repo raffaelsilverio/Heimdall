@@ -68,6 +68,9 @@ func testRequest() SessionRequest {
 				{Name: "X-Heimdall-Program", Value: "profile-marker"},
 			},
 		},
+		Egress: assessment.Scope{Entries: []assessment.ScopeEntry{
+			{Effect: assessment.ScopeInclude, Type: assessment.ScopeURL, Value: "https://example.test/"},
+		}},
 	}
 }
 
@@ -178,13 +181,25 @@ func TestClientSessionLifecycle(t *testing.T) {
 		created.PolicyRevision != session.PolicyRevision || !created.CreatedAt.Equal(session.CreatedAt) {
 		t.Fatalf("created session = %+v, want %+v", created, session)
 	}
-	if len(createdBody) != 5 {
-		t.Fatalf("request body keys = %v, want the identity fields and request_profile", createdBody)
+	if len(createdBody) != 6 {
+		t.Fatalf("request body keys = %v, want the identity fields, request_profile, and egress_scope", createdBody)
 	}
-	for _, field := range []string{"program_id", "test_account_id", "scope_hash", "policy_revision", "request_profile"} {
+	for _, field := range []string{"program_id", "test_account_id", "scope_hash", "policy_revision", "request_profile", "egress_scope"} {
 		if _, ok := createdBody[field]; !ok {
 			t.Fatalf("request body omitted %s", field)
 		}
+	}
+	egress, ok := createdBody["egress_scope"].(map[string]any)
+	if !ok {
+		t.Fatalf("egress_scope = %T, want an object", createdBody["egress_scope"])
+	}
+	entries, ok := egress["entries"].([]any)
+	if !ok || len(entries) != 1 {
+		t.Fatalf("egress_scope entries = %v", egress["entries"])
+	}
+	entry, _ := entries[0].(map[string]any)
+	if entry["effect"] != "include" || entry["type"] != "url" || entry["value"] != "https://example.test/" {
+		t.Fatalf("egress entry = %v", entry)
 	}
 	profile, ok := createdBody["request_profile"].(map[string]any)
 	if !ok {
@@ -268,6 +283,7 @@ func TestClientMapsWorkerErrors(t *testing.T) {
 		{status: http.StatusNotFound, want: ErrSessionNotFound},
 		{status: http.StatusConflict, want: ErrSessionExists},
 		{status: http.StatusTooManyRequests, want: ErrSessionLimit},
+		{status: http.StatusPreconditionFailed, want: ErrEgressBlocked},
 		{status: http.StatusBadGateway, want: ErrDriverFailure},
 		{status: http.StatusServiceUnavailable, want: ErrDriverUnavailable},
 	}
@@ -361,12 +377,20 @@ func TestClientValidatesRequestsBeforeNetwork(t *testing.T) {
 		request.Profile = profile
 		return request
 	}
+	withEgress := func(scope assessment.Scope) SessionRequest {
+		request := valid
+		request.Egress = scope
+		return request
+	}
 	invalid = append(invalid,
 		withProfile(assessment.RequestProfile{UserAgent: "HeimdallTest/1.0", Headers: []assessment.RequestHeader{{Name: "Authorization", Value: "secret"}}}),
 		withProfile(assessment.RequestProfile{UserAgent: "HeimdallTest/1.0", Headers: []assessment.RequestHeader{{Name: "X-Test", Value: "a"}, {Name: "x-test", Value: "b"}}}),
 		withProfile(assessment.RequestProfile{UserAgent: "HeimdallTest/1.0", Headers: []assessment.RequestHeader{{Name: "X-Test", Value: "a\nb"}}}),
 		withProfile(assessment.RequestProfile{UserAgent: "HeimdallTest/1.0", Headers: []assessment.RequestHeader{{Name: "X-Test", Value: "café"}}}),
 		withProfile(assessment.RequestProfile{UserAgent: strings.Repeat("a", assessment.MaxRequestUserAgentBytes+1)}),
+		withEgress(assessment.Scope{}),
+		withEgress(assessment.Scope{Entries: []assessment.ScopeEntry{{Effect: assessment.ScopeInclude, Type: assessment.ScopeURL, Value: "file:///etc/passwd"}}}),
+		withEgress(assessment.Scope{Entries: []assessment.ScopeEntry{{Effect: assessment.ScopeExclude, Type: assessment.ScopeDomain, Value: "example.test"}}}),
 	)
 	for _, request := range invalid {
 		if _, err := client.OpenSession(context.Background(), request); err == nil {

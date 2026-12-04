@@ -82,6 +82,7 @@ func newBrowserSessionOpenCommand() *cobra.Command {
 					ScopeHash:      authorization.Program.ScopeHash,
 					PolicyRevision: authorization.BrowserSessionPolicyRevision(),
 					Profile:        authorization.Profile,
+					Egress:         authorization.Program.Scope,
 				})
 				if err != nil {
 					return err
@@ -185,21 +186,15 @@ func newBrowserSessionNavigateCommand() *cobra.Command {
 				}
 				navigation, err := client.Navigate(cmd.Context(), authorization.Session.ID, target)
 				if err != nil {
+					if errors.Is(err, browser.ErrEgressBlocked) {
+						return closeEscapedBrowserSession(cmd, database, client, authorization.Session.ID, err)
+					}
 					return err
 				}
 				if err := authorization.VerifyBrowserNavigationOutcome(navigation.URL); err != nil {
 					return closeEscapedBrowserSession(cmd, database, client, authorization.Session.ID, err)
 				}
-				if jsonOutput {
-					encoded, err := json.MarshalIndent(navigation, "", "  ")
-					if err != nil {
-						return fmt.Errorf("encode browser navigation: %w", err)
-					}
-					_, err = fmt.Fprintln(cmd.OutOrStdout(), string(encoded))
-					return err
-				}
-				_, err = fmt.Fprintf(cmd.OutOrStdout(), "URL: %s\nStatus: %d\n", navigation.URL, navigation.Status)
-				return err
+				return printBrowserNavigation(cmd, navigation, jsonOutput)
 			})
 		},
 	}
@@ -208,6 +203,26 @@ func newBrowserSessionNavigateCommand() *cobra.Command {
 	command.Flags().BoolVar(&jsonOutput, "json", false, "Emit the navigation outcome as JSON")
 	_ = command.MarkFlagRequired("target")
 	return command
+}
+
+func printBrowserNavigation(cmd *cobra.Command, navigation browser.Navigation, jsonOutput bool) error {
+	if jsonOutput {
+		encoded, err := json.MarshalIndent(navigation, "", "  ")
+		if err != nil {
+			return fmt.Errorf("encode browser navigation: %w", err)
+		}
+		_, err = fmt.Fprintln(cmd.OutOrStdout(), string(encoded))
+		return err
+	}
+	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "URL: %s\nStatus: %d\nRequests: %d\n",
+		navigation.URL, navigation.Status, len(navigation.Requests)); err != nil {
+		return err
+	}
+	if !navigation.Truncated {
+		return nil
+	}
+	_, err := fmt.Fprintln(cmd.OutOrStdout(), "Truncated: true")
+	return err
 }
 
 // closeEscapedBrowserSession fails closed when a navigation leaves the

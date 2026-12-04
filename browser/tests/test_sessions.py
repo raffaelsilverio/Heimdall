@@ -4,8 +4,9 @@ import unittest
 import uuid
 from datetime import datetime, timezone
 
-from heimdall_browser.driver import DriverUnavailable
+from heimdall_browser.driver import DriverUnavailable, NavigationBlocked
 from heimdall_browser.protocol import (
+    EgressEntry,
     Navigation,
     RequestProfile,
     Session,
@@ -14,6 +15,7 @@ from heimdall_browser.protocol import (
 from heimdall_browser.sessions import (
     DriverFailure,
     DriverUnavailableError,
+    NavigationBlockedError,
     SessionExists,
     SessionLimitReached,
     SessionManager,
@@ -37,6 +39,7 @@ class FakeDriver:
         self.fail_open = False
         self.fail_close = False
         self.fail_navigate = False
+        self.blocked_navigate = False
         self.navigations: list[tuple[str, str]] = []
 
     def available(self) -> bool:
@@ -48,6 +51,8 @@ class FakeDriver:
         self.opened.append(session.session_id)
 
     def navigate(self, session_id: str, url: str) -> Navigation:
+        if self.blocked_navigate:
+            raise NavigationBlocked("blocked")
         if self.fail_navigate:
             raise RuntimeError("navigate failed")
         self.navigations.append((session_id, url))
@@ -69,6 +74,14 @@ def request(program: str = "program-1", account: str = "account-1") -> SessionRe
         scope_hash=SCOPE_HASH,
         policy_revision=3,
         profile=PROFILE,
+        egress=(
+            EgressEntry(
+                effect="include",
+                kind="domain",
+                value="app.example.test",
+                ports=(443,),
+            ),
+        ),
     )
 
 
@@ -154,6 +167,15 @@ class SessionManagerTests(unittest.TestCase):
         manager.close_all()
         with self.assertRaises(DriverUnavailableError):
             manager.navigate(session.session_id, "https://app.example.test/")
+
+    def test_egress_block_is_reported_as_precondition_failure(self) -> None:
+        manager, driver = self.manager()
+        session = manager.open(request())
+        driver.blocked_navigate = True
+        with self.assertRaises(NavigationBlockedError) as captured:
+            manager.navigate(session.session_id, "https://app.example.test/")
+        self.assertEqual(captured.exception.code, "egress_blocked")
+        self.assertEqual(captured.exception.status, 412)
 
     def test_navigation_rejects_unknown_session(self) -> None:
         manager, _ = self.manager()

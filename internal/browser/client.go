@@ -20,6 +20,7 @@ import (
 var (
 	identifierPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 	scopeHashPattern  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	methodPattern     = regexp.MustCompile(`^[A-Z][A-Z0-9-]{0,15}$`)
 )
 
 // Client talks to a loopback browser worker. It never stores cookies and never
@@ -104,6 +105,7 @@ type sessionRequestWire struct {
 	ScopeHash      string             `json:"scope_hash"`
 	PolicyRevision int64              `json:"policy_revision"`
 	RequestProfile requestProfileWire `json:"request_profile"`
+	EgressScope    assessment.Scope   `json:"egress_scope"`
 }
 
 type requestProfileWire struct {
@@ -127,6 +129,10 @@ func (r SessionRequest) wire() (sessionRequestWire, error) {
 	if err != nil {
 		return sessionRequestWire{}, fmt.Errorf("browser session request profile: %w", err)
 	}
+	egress, err := assessment.NormalizeScope(r.Egress)
+	if err != nil {
+		return sessionRequestWire{}, fmt.Errorf("browser session egress scope: %w", err)
+	}
 	headers := make([]requestHeaderWire, 0, len(profile.Headers))
 	for _, header := range profile.Headers {
 		headers = append(headers, requestHeaderWire{Name: header.Name, Value: header.Value})
@@ -137,6 +143,7 @@ func (r SessionRequest) wire() (sessionRequestWire, error) {
 		ScopeHash:      r.ScopeHash,
 		PolicyRevision: r.PolicyRevision,
 		RequestProfile: requestProfileWire{UserAgent: profile.UserAgent, Headers: headers},
+		EgressScope:    egress,
 	}, nil
 }
 
@@ -190,13 +197,37 @@ func (c *Client) Navigate(ctx context.Context, sessionID, target string) (Naviga
 	if err := decodeStrict(raw, &navigation); err != nil {
 		return Navigation{}, err
 	}
-	if err := ValidateNavigationURL(navigation.URL); err != nil {
-		return Navigation{}, fmt.Errorf("%w: invalid final URL", ErrProtocol)
-	}
-	if navigation.Status < 0 || navigation.Status > 599 {
-		return Navigation{}, fmt.Errorf("%w: invalid navigation status", ErrProtocol)
+	if err := validateNavigation(navigation); err != nil {
+		return Navigation{}, err
 	}
 	return navigation, nil
+}
+
+func validateNavigation(navigation Navigation) error {
+	if err := ValidateNavigationURL(navigation.URL); err != nil {
+		return fmt.Errorf("%w: invalid final URL", ErrProtocol)
+	}
+	if navigation.Status < 0 || navigation.Status > 599 {
+		return fmt.Errorf("%w: invalid navigation status", ErrProtocol)
+	}
+	if len(navigation.Requests) > MaxNavigationObservations {
+		return fmt.Errorf("%w: too many network observations", ErrProtocol)
+	}
+	for _, observation := range navigation.Requests {
+		if !methodPattern.MatchString(observation.Method) {
+			return fmt.Errorf("%w: invalid observed method", ErrProtocol)
+		}
+		if err := ValidateNavigationURL(observation.URL); err != nil {
+			return fmt.Errorf("%w: invalid observed URL", ErrProtocol)
+		}
+		if observation.Status < 0 || observation.Status > 599 {
+			return fmt.Errorf("%w: invalid observed status", ErrProtocol)
+		}
+		if observation.Blocked && (observation.Status != 0 || observation.Redirect) {
+			return fmt.Errorf("%w: contradictory blocked observation", ErrProtocol)
+		}
+	}
+	return nil
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body any) ([]byte, error) {
@@ -205,6 +236,9 @@ func (c *Client) do(ctx context.Context, method, path string, body any) ([]byte,
 		encoded, err := json.Marshal(body)
 		if err != nil {
 			return nil, fmt.Errorf("encode browser worker request: %w", err)
+		}
+		if len(encoded) > MaxRequestBytes {
+			return nil, fmt.Errorf("browser worker request exceeds %d bytes", MaxRequestBytes)
 		}
 		reader = bytes.NewReader(encoded)
 	}
@@ -264,6 +298,8 @@ func workerError(status int, raw []byte) error {
 		return ErrSessionExists
 	case http.StatusTooManyRequests:
 		return ErrSessionLimit
+	case http.StatusPreconditionFailed:
+		return ErrEgressBlocked
 	case http.StatusBadGateway:
 		return ErrDriverFailure
 	case http.StatusServiceUnavailable:

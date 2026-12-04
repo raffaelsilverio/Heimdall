@@ -15,6 +15,11 @@ PROFILE = {
     "user_agent": "HeimdallTest/1.0",
     "headers": [{"name": "X-Heimdall-Program", "value": "program-1"}],
 }
+EGRESS = {
+    "entries": [
+        {"effect": "include", "type": "domain", "value": "app.example.test", "ports": [443]}
+    ]
+}
 
 
 class FakeDriver:
@@ -83,6 +88,7 @@ class WorkerServerTests(unittest.TestCase):
                 "scope_hash": SCOPE_HASH,
                 "policy_revision": 4,
                 "request_profile": PROFILE,
+                "egress_scope": EGRESS,
             }
         ).encode()
         status, _, payload = self.call("POST", "/v1/sessions", body)
@@ -131,7 +137,7 @@ class WorkerServerTests(unittest.TestCase):
         status, _, payload = self.call("GET", f"/v1/sessions/{session['session_id']}")
         self.assertEqual(status, 404, payload)
 
-    def test_navigation_returns_only_url_and_status(self) -> None:
+    def test_navigation_returns_url_status_and_secret_free_observations(self) -> None:
         session = self.open_session()
         target = "https://app.example.test/dashboard?tab=1"
         body = json.dumps({"url": target}).encode()
@@ -139,7 +145,10 @@ class WorkerServerTests(unittest.TestCase):
             "POST", f"/v1/sessions/{session['session_id']}/navigate", body
         )
         self.assertEqual(status, 200, payload)
-        self.assertEqual(json.loads(payload), {"url": target, "status": 200})
+        self.assertEqual(
+            json.loads(payload),
+            {"url": target, "status": 200, "requests": [], "truncated": False},
+        )
         self.assertEqual(headers.get("Cache-Control"), "no-store")
         self.assertEqual(self.driver.navigations, [(session["session_id"], target)])
         for forbidden in ("cookie", "token", "authorization", "storage_state"):
@@ -169,6 +178,7 @@ class WorkerServerTests(unittest.TestCase):
                 "scope_hash": SCOPE_HASH,
                 "policy_revision": 4,
                 "request_profile": PROFILE,
+                "egress_scope": EGRESS,
             }
         ).encode()
         status, _, payload = self.call("POST", "/v1/sessions", body)
@@ -186,6 +196,7 @@ class WorkerServerTests(unittest.TestCase):
                     "user_agent": "HeimdallTest/1.0",
                     "headers": [{"name": "Authorization", "value": "smuggled-secret"}],
                 },
+                "egress_scope": EGRESS,
             }
         ).encode()
         cases = [

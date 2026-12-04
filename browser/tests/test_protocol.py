@@ -7,6 +7,7 @@ from heimdall_browser.protocol import (
     Session,
     ValidationError,
     decode_json,
+    parse_egress_scope,
     parse_navigation_request,
     parse_request_profile,
     parse_session_request,
@@ -23,6 +24,15 @@ def valid_profile() -> dict[str, object]:
     }
 
 
+def valid_egress() -> dict[str, object]:
+    return {
+        "entries": [
+            {"effect": "include", "type": "domain", "value": "app.example.test", "ports": [443]},
+            {"effect": "exclude", "type": "url", "value": "https://app.example.test/private"},
+        ]
+    }
+
+
 def valid_body() -> dict[str, object]:
     return {
         "program_id": "program-1",
@@ -30,6 +40,7 @@ def valid_body() -> dict[str, object]:
         "scope_hash": SCOPE_HASH,
         "policy_revision": 2,
         "request_profile": valid_profile(),
+        "egress_scope": valid_egress(),
     }
 
 
@@ -44,6 +55,9 @@ class ParseSessionRequestTests(unittest.TestCase):
         self.assertEqual(
             request.profile.header_dict(), {"X-Heimdall-Program": "profile-marker"}
         )
+        self.assertEqual(len(request.egress), 2)
+        self.assertEqual(request.egress[0].kind, "domain")
+        self.assertEqual(request.egress[0].ports, (443,))
 
     def test_rejects_non_object_and_wrong_keys(self) -> None:
         cases = [
@@ -82,6 +96,54 @@ class ParseSessionRequestTests(unittest.TestCase):
                 body["policy_revision"] = value
                 with self.assertRaises(ValidationError):
                     parse_session_request(body)
+
+
+class ParseEgressScopeTests(unittest.TestCase):
+    def test_accepts_and_normalizes_entries(self) -> None:
+        entries = parse_egress_scope(
+            {
+                "entries": [
+                    {"effect": "include", "type": "wildcard_domain", "value": "*.Example.Test.", "ports": [443, 80, 443]},
+                    {"effect": "include", "type": "ip", "value": "192.0.2.10"},
+                    {"effect": "exclude", "type": "cidr", "value": "192.0.2.0/24"},
+                ]
+            }
+        )
+        self.assertEqual(entries[0].value, "example.test")
+        self.assertEqual(entries[0].ports, (80, 443))
+        self.assertEqual(entries[1].value, "192.0.2.10")
+        self.assertEqual(entries[2].value, "192.0.2.0/24")
+
+    def test_rejects_unsafe_or_malformed_entries(self) -> None:
+        cases: list[object] = [
+            [],
+            {},
+            {"entries": []},
+            {"entries": [{"effect": "include", "type": "domain", "value": "a.test"}], "extra": True},
+            {"entries": [{"effect": "deny", "type": "domain", "value": "a.test"}]},
+            {"entries": [{"effect": "include", "type": "regex", "value": ".*"}]},
+            {"entries": [{"effect": "include", "type": "domain", "value": "*.a.test"}]},
+            {"entries": [{"effect": "include", "type": "wildcard_domain", "value": "a.*.test"}]},
+            {"entries": [{"effect": "include", "type": "url", "value": "file:///etc/passwd"}]},
+            {"entries": [{"effect": "include", "type": "url", "value": "https://u:p@a.test/"}]},
+            {"entries": [{"effect": "include", "type": "url", "value": "https://a.test/#frag"}]},
+            {"entries": [{"effect": "include", "type": "ip", "value": "not-an-ip"}]},
+            {"entries": [{"effect": "include", "type": "cidr", "value": "192.0.2.0/99"}]},
+            {"entries": [{"effect": "include", "type": "domain", "value": "a.test", "ports": [0]}]},
+            {"entries": [{"effect": "include", "type": "domain", "value": "a.test", "ports": [True]}]},
+            {"entries": [{"effect": "include", "type": "domain", "value": "a.test", "ports": [70000]}]},
+            {"entries": [{"effect": "include", "type": "domain", "value": "a.test", "unknown": 1}]},
+            {"entries": [{"effect": "exclude", "type": "domain", "value": "a.test"}]},
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValidationError):
+                    parse_egress_scope(payload)
+
+    def test_rejects_more_than_the_entry_limit(self) -> None:
+        entry = {"effect": "include", "type": "domain", "value": "a.test"}
+        with self.assertRaises(ValidationError):
+            parse_egress_scope({"entries": [entry] * 65})
 
 
 class ParseRequestProfileTests(unittest.TestCase):

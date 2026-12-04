@@ -23,7 +23,14 @@ func TestClientNavigate(t *testing.T) {
 		if err := json.NewDecoder(request.Body).Decode(&requestBody); err != nil {
 			t.Errorf("decode navigation body: %v", err)
 		}
-		writeJSON(t, response, Navigation{URL: finalURL, Status: http.StatusOK})
+		writeJSON(t, response, Navigation{
+			URL: finalURL, Status: http.StatusOK,
+			Requests: []NetworkObservation{
+				{Method: "GET", URL: target, Status: http.StatusFound, Redirect: true},
+				{Method: "GET", URL: finalURL, Status: http.StatusOK},
+				{Method: "POST", URL: "https://collector.example.test/hit", Blocked: true},
+			},
+		})
 	})
 	navigation, err := client.Navigate(context.Background(), testSessionID, target)
 	if err != nil {
@@ -31,6 +38,11 @@ func TestClientNavigate(t *testing.T) {
 	}
 	if navigation.URL != finalURL || navigation.Status != http.StatusOK {
 		t.Fatalf("navigation = %+v", navigation)
+	}
+	if len(navigation.Requests) != 3 || !navigation.Requests[0].Redirect ||
+		navigation.Requests[1].URL != finalURL || !navigation.Requests[2].Blocked ||
+		navigation.Truncated {
+		t.Fatalf("navigation observations = %+v", navigation)
 	}
 	if len(requestBody) != 1 || requestBody["url"] != target {
 		t.Fatalf("navigation request body = %v, want only the target url", requestBody)
@@ -72,7 +84,21 @@ func TestClientRejectsInvalidNavigationResponses(t *testing.T) {
 		`{"url":"https://example.test/","status":-1}`,
 		`{"url":"https://example.test/","status":200,"extra":true}`,
 		`{"url":"https://example.test/","status":200} {}`,
+		`{"url":"https://example.test/","status":200,"requests":[{"method":"get","url":"https://example.test/","status":200,"redirect":false}],"truncated":false}`,
+		`{"url":"https://example.test/","status":200,"requests":[{"method":"GET","url":"javascript:alert(1)","status":200,"redirect":false}],"truncated":false}`,
+		`{"url":"https://example.test/","status":200,"requests":[{"method":"GET","url":"https://example.test/","status":700,"redirect":false}],"truncated":false}`,
+		`{"url":"https://example.test/","status":200,"requests":[{"method":"GET","url":"https://example.test/","status":200,"redirect":false,"extra":true}],"truncated":false}`,
+		`{"url":"https://example.test/","status":200,"requests":[{"method":"GET","url":"https://example.test/","status":200,"redirect":true,"blocked":true}],"truncated":false}`,
 	}
+	tooMany := make([]NetworkObservation, MaxNavigationObservations+1)
+	for index := range tooMany {
+		tooMany[index] = NetworkObservation{Method: "GET", URL: "https://example.test/", Status: 200}
+	}
+	encodedTooMany, err := json.Marshal(Navigation{URL: "https://example.test/", Status: 200, Requests: tooMany})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases = append(cases, string(encodedTooMany))
 	for _, body := range cases {
 		client := newTestClient(t, func(response http.ResponseWriter, request *http.Request) {
 			requireAuthorization(t, request)

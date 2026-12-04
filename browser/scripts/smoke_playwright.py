@@ -30,6 +30,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 BROWSER_DIR = Path(__file__).resolve().parent.parent
 STARTUP_TIMEOUT = 45.0
@@ -51,7 +52,11 @@ class LocalPage(BaseHTTPRequestHandler):
             OBSERVED_REQUESTS.append(
                 {"path": self.path, "headers": dict(self.headers.items())}
             )
-        body = b"<!doctype html><title>heimdall smoke</title><p>ok</p>"
+        body = (
+            b"<!doctype html><title>heimdall smoke</title>"
+            b"<script src=\"https://blocked.example.invalid/app.js\"></script>"
+            b"<p>ok</p>"
+        )
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", str(len(body)))
@@ -143,6 +148,7 @@ def run_smoke(base: str, token: str, page_url: str, environment: dict[str, str])
                 if driver.get("name") != "playwright" or not driver.get("available"):
                     return fail(f"unexpected health payload: {health!r}", log_path)
 
+                page = urlsplit(page_url)
                 request = {
                     "program_id": "smoke-program",
                     "test_account_id": "smoke-account",
@@ -153,6 +159,15 @@ def run_smoke(base: str, token: str, page_url: str, environment: dict[str, str])
                         "headers": [
                             {"name": SMOKE_HEADER_NAME, "value": SMOKE_HEADER_VALUE}
                         ],
+                    },
+                    "egress_scope": {
+                        "entries": [
+                            {
+                                "effect": "include",
+                                "type": "url",
+                                "value": f"{page.scheme}://{page.netloc}/",
+                            }
+                        ]
                     },
                 }
                 status, opened = call(base, token, "POST", "/v1/sessions", request)
@@ -181,8 +196,36 @@ def run_smoke(base: str, token: str, page_url: str, environment: dict[str, str])
                     f"/v1/sessions/{session_id}/navigate",
                     {"url": page_url},
                 )
-                if status != 200 or navigation != {"url": page_url, "status": 200}:
+                if status != 200 or not isinstance(navigation, dict):
                     return fail(f"navigate returned {status}: {navigation!r}", log_path)
+                if navigation.get("url") != page_url or navigation.get("status") != 200:
+                    return fail(f"unexpected navigation outcome: {navigation!r}", log_path)
+                if navigation.get("truncated") is not False:
+                    return fail(f"navigation unexpectedly truncated: {navigation!r}", log_path)
+                observed = navigation.get("requests")
+                if not isinstance(observed, list):
+                    return fail(f"navigation omitted observations: {navigation!r}", log_path)
+                sanitized_page_url = page_url.split("?", 1)[0]
+                main = [
+                    item for item in observed if item.get("url") == sanitized_page_url
+                ]
+                if len(main) != 1 or main[0].get("method") != "GET" or main[0].get("status") != 200:
+                    return fail(f"main navigation was not observed: {observed!r}", log_path)
+                for forbidden in ("cookie", "authorization", "set-cookie", "body"):
+                    if forbidden in json.dumps(navigation).lower():
+                        return fail("navigation observations leaked a secret field", log_path)
+                if LOG_SECRET_MARKER in json.dumps(observed):
+                    return fail("navigation observations leaked the query string", log_path)
+                blocked = [
+                    item
+                    for item in observed
+                    if item.get("url") == "https://blocked.example.invalid/app.js"
+                ]
+                if len(blocked) != 1 or blocked[0].get("blocked") is not True:
+                    return fail(
+                        f"the out-of-scope subresource was not blocked: {observed!r}",
+                        log_path,
+                    )
 
                 with OBSERVED_LOCK:
                     observed = list(OBSERVED_REQUESTS)

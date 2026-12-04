@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Callable, Dict
 
-from .driver import Driver, DriverUnavailable
+from .driver import Driver, DriverUnavailable, NavigationBlocked
 from .protocol import PROTOCOL_VERSION, Navigation, Session, SessionRequest
 
 MIN_SESSIONS = 1
@@ -49,6 +49,11 @@ class DriverFailure(SessionError):
 class DriverUnavailableError(SessionError):
     code = "driver_unavailable"
     status = 503
+
+
+class NavigationBlockedError(SessionError):
+    code = "egress_blocked"
+    status = 412
 
 
 def _utc_now() -> datetime:
@@ -151,6 +156,8 @@ class SessionManager:
                 raise SessionNotFound("session not found")
         try:
             return self._driver.navigate(session_id, url)
+        except NavigationBlocked as exc:
+            raise NavigationBlockedError(str(exc)) from exc
         except DriverUnavailable as exc:
             raise DriverUnavailableError(str(exc)) from exc
         except SessionError:

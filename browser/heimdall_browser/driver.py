@@ -16,6 +16,10 @@ class DriverUnavailable(Exception):
     """Raised when no reviewed browser driver can serve the request."""
 
 
+class NavigationBlocked(Exception):
+    """Raised when the worker's egress policy blocks a top-level navigation."""
+
+
 class Driver(Protocol):
     name: str
     browser: str

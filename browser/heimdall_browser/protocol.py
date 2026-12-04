@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from dataclasses import dataclass
@@ -13,6 +14,11 @@ PROTOCOL_VERSION = "1"
 MAX_BODY_BYTES = 16 * 1024
 MAX_POLICY_REVISION = 1_000_000_000
 MAX_URL_BYTES = 2048
+MAX_OBSERVATIONS = 64
+MAX_OBSERVATION_METHOD_BYTES = 16
+MAX_EGRESS_ENTRIES = 64
+MAX_EGRESS_VALUE_BYTES = 2048
+MAX_EGRESS_PORTS = 16
 MAX_REQUEST_HEADERS = 16
 MAX_USER_AGENT_BYTES = 256
 MAX_HEADER_NAME_BYTES = 64
@@ -28,11 +34,17 @@ _SESSION_KEYS = frozenset(
         "scope_hash",
         "policy_revision",
         "request_profile",
+        "egress_scope",
     }
 )
 _REQUEST_PROFILE_KEYS = frozenset({"user_agent", "headers"})
 _HEADER_KEYS = frozenset({"name", "value"})
 _NAVIGATION_KEYS = frozenset({"url"})
+_EGRESS_SCOPE_KEYS = frozenset({"entries"})
+_EGRESS_ENTRY_KEYS = frozenset({"effect", "type", "value", "ports"})
+_EGRESS_EFFECTS = frozenset({"include", "exclude"})
+_EGRESS_TYPES = frozenset({"domain", "wildcard_domain", "url", "ip", "cidr"})
+_DOMAIN_LABEL_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 # Reserved exactly as in the Go core's request profile: framing and credential
 # headers stay owned by the transport, never by a program rule.
@@ -89,12 +101,28 @@ class RequestProfile:
 
 
 @dataclass(frozen=True)
+class EgressEntry:
+    """One normalized program scope entry used to guard browser egress.
+
+    The core sends its normalized active scope so the worker can abort requests
+    and redirects that leave it. The worker never broadens this policy and the
+    core remains authoritative for top-level navigation authorization.
+    """
+
+    effect: str
+    kind: str
+    value: str
+    ports: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class SessionRequest:
     program_id: str
     test_account_id: str
     scope_hash: str
     policy_revision: int
     profile: RequestProfile
+    egress: tuple[EgressEntry, ...]
 
 
 @dataclass(frozen=True)
@@ -117,14 +145,46 @@ class Session:
 
 
 @dataclass(frozen=True)
+class ObservedRequest:
+    """One secret-free network observation: no headers, bodies, or cookies."""
+
+    method: str
+    url: str
+    status: int
+    redirect: bool
+    blocked: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "method": self.method,
+            "url": self.url,
+            "status": self.status,
+            "redirect": self.redirect,
+            "blocked": self.blocked,
+        }
+
+
+@dataclass(frozen=True)
 class Navigation:
-    """Secret-free outcome of one top-level navigation."""
+    """Secret-free outcome of one top-level navigation.
+
+    ``requests`` carries bounded request/response metadata observed while the
+    navigation settled. It never carries headers, bodies, cookies, or
+    credentials; ``truncated`` reports that the observation cap was reached.
+    """
 
     url: str
     status: int
+    requests: tuple[ObservedRequest, ...] = ()
+    truncated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {"url": self.url, "status": self.status}
+        return {
+            "url": self.url,
+            "status": self.status,
+            "requests": [request.to_dict() for request in self.requests],
+            "truncated": self.truncated,
+        }
 
 
 def _require_object(payload: Any) -> Mapping[str, Any]:
@@ -147,7 +207,7 @@ def parse_session_request(payload: Any) -> SessionRequest:
     if set(body) != _SESSION_KEYS:
         raise ValidationError(
             "body must contain exactly program_id, test_account_id, scope_hash, "
-            "policy_revision, and request_profile"
+            "policy_revision, request_profile, and egress_scope"
         )
     program_id = _canonical_identifier(body, "program_id")
     test_account_id = _canonical_identifier(body, "test_account_id")
@@ -169,6 +229,7 @@ def parse_session_request(payload: Any) -> SessionRequest:
         scope_hash=scope_hash,
         policy_revision=policy_revision,
         profile=parse_request_profile(body.get("request_profile")),
+        egress=parse_egress_scope(body.get("egress_scope")),
     )
 
 
@@ -221,6 +282,113 @@ def _printable_value(value: Any, label: str, maximum: int) -> str:
         if not 0x20 <= ord(character) <= 0x7E:
             raise ValidationError(f"{label} must contain printable ASCII bytes only")
     return value
+
+
+def parse_egress_scope(payload: Any) -> tuple[EgressEntry, ...]:
+    body = _require_object(payload)
+    if set(body) != _EGRESS_SCOPE_KEYS:
+        raise ValidationError("egress_scope must contain exactly entries")
+    raw_entries = body.get("entries")
+    if not isinstance(raw_entries, list):
+        raise ValidationError("egress_scope.entries must be a list")
+    if not 1 <= len(raw_entries) <= MAX_EGRESS_ENTRIES:
+        raise ValidationError(
+            f"egress_scope.entries must contain between 1 and {MAX_EGRESS_ENTRIES} entries"
+        )
+    entries: list[EgressEntry] = []
+    has_include = False
+    for raw_entry in raw_entries:
+        entry = _parse_egress_entry(raw_entry)
+        if entry.effect == "include":
+            has_include = True
+        entries.append(entry)
+    if not has_include:
+        raise ValidationError("egress_scope must contain at least one include entry")
+    return tuple(entries)
+
+
+def _parse_egress_entry(payload: Any) -> EgressEntry:
+    body = _require_object(payload)
+    keys = set(body)
+    if keys not in (_EGRESS_ENTRY_KEYS, _EGRESS_ENTRY_KEYS - {"ports"}):
+        raise ValidationError(
+            "each egress entry must contain exactly effect, type, value, and optional ports"
+        )
+    effect = body.get("effect")
+    if effect not in _EGRESS_EFFECTS:
+        raise ValidationError("egress entry effect must be include or exclude")
+    kind = body.get("type")
+    if kind not in _EGRESS_TYPES:
+        raise ValidationError("egress entry type is not supported")
+    value = _scope_value(body.get("value"), kind)
+    ports = _scope_ports(body.get("ports", []))
+    return EgressEntry(effect=effect, kind=kind, value=value, ports=ports)
+
+
+def _scope_value(value: Any, kind: str) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= MAX_EGRESS_VALUE_BYTES:
+        raise ValidationError(
+            f"egress entry value must be between 1 and {MAX_EGRESS_VALUE_BYTES} bytes"
+        )
+    for character in value:
+        if not 0x21 <= ord(character) <= 0x7E:
+            raise ValidationError("egress entry value must contain printable ASCII bytes only")
+    if kind in ("domain", "wildcard_domain"):
+        return _scope_domain(value, kind)
+    if kind == "ip":
+        try:
+            return str(ipaddress.ip_address(value))
+        except ValueError as exc:
+            raise ValidationError("egress entry ip address is not valid") from exc
+    if kind == "cidr":
+        try:
+            return str(ipaddress.ip_network(value, strict=False))
+        except ValueError as exc:
+            raise ValidationError("egress entry cidr range is not valid") from exc
+    try:
+        parts = urlsplit(value)
+        parts.port  # noqa: B018 - validates the port
+    except ValueError as exc:
+        raise ValidationError("egress entry url is not valid") from exc
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValidationError("egress entry url must be an absolute http(s) URL")
+    if parts.username is not None or parts.password is not None:
+        raise ValidationError("egress entry url must not include credentials")
+    if parts.fragment:
+        raise ValidationError("egress entry url must not include a fragment")
+    return value
+
+
+def _scope_domain(value: str, kind: str) -> str:
+    if kind == "wildcard_domain":
+        if value.startswith("*."):
+            value = value[2:]
+        if "*" in value:
+            raise ValidationError("egress wildcard domain supports only a leading '*.'")
+    if "*" in value or "/" in value or ":" in value:
+        raise ValidationError("egress entry domain is not a DNS name")
+    domain = value.lower().rstrip(".")
+    if not 1 <= len(domain) <= 253:
+        raise ValidationError("egress entry domain must be between 1 and 253 characters")
+    for label in domain.split("."):
+        if len(label) > 63 or not _DOMAIN_LABEL_PATTERN.fullmatch(label):
+            raise ValidationError("egress entry domain is not a valid DNS name")
+    return domain
+
+
+def _scope_ports(value: Any) -> tuple[int, ...]:
+    if not isinstance(value, list):
+        raise ValidationError("egress entry ports must be a list")
+    if len(value) > MAX_EGRESS_PORTS:
+        raise ValidationError(
+            f"egress entry ports must contain at most {MAX_EGRESS_PORTS} ports"
+        )
+    ports: set[int] = set()
+    for port in value:
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValidationError("egress entry ports must be integers between 1 and 65535")
+        ports.add(port)
+    return tuple(sorted(ports))
 
 
 def parse_navigation_request(payload: Any) -> str:

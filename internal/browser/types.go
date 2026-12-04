@@ -18,17 +18,19 @@ const ProtocolVersion = "1"
 
 // Limits enforced on both sides of the contract.
 const (
-	MaxResponseBytes    = 256 << 10
-	DefaultTimeout      = 5 * time.Second
-	MinTimeout          = time.Second
-	MaxTimeout          = 30 * time.Second
-	MinTokenBytes       = 32
-	MaxTokenBytes       = 256
-	MaxPolicyRevision   = 1_000_000_000
-	MinPolicyRevision   = 1
-	MaxURLBytes         = 2048
-	LoopbackIPv4Address = "127.0.0.1"
-	LoopbackIPv6Address = "::1"
+	MaxResponseBytes          = 256 << 10
+	MaxRequestBytes           = 16 << 10
+	DefaultTimeout            = 5 * time.Second
+	MinTimeout                = time.Second
+	MaxTimeout                = 30 * time.Second
+	MinTokenBytes             = 32
+	MaxTokenBytes             = 256
+	MaxPolicyRevision         = 1_000_000_000
+	MinPolicyRevision         = 1
+	MaxURLBytes               = 2048
+	MaxNavigationObservations = 64
+	LoopbackIPv4Address       = "127.0.0.1"
+	LoopbackIPv6Address       = "::1"
 )
 
 var (
@@ -48,6 +50,9 @@ var (
 	ErrDriverUnavailable = errors.New("browser worker driver is unavailable")
 	// ErrProtocol reports a malformed or contradictory worker response.
 	ErrProtocol = errors.New("browser worker protocol violation")
+	// ErrEgressBlocked reports a navigation the worker refused because the
+	// target or a redirect left the program's active scope.
+	ErrEgressBlocked = errors.New("browser worker blocked navigation outside the program scope")
 )
 
 // APIError is an unmapped worker response. It never contains the response body.
@@ -77,7 +82,8 @@ type Health struct {
 }
 
 // SessionRequest binds one isolated browser session to a program, test account,
-// scope snapshot, data-access revision, and the mandatory request profile.
+// scope snapshot, data-access revision, the mandatory request profile, and the
+// program's active scope used by the worker as a defense-in-depth egress guard.
 //
 // Profile values are sent to the worker only. They are never returned in session
 // metadata, never logged, and never persisted by this package. The client builds
@@ -88,6 +94,7 @@ type SessionRequest struct {
 	ScopeHash      string                    `json:"scope_hash"`
 	PolicyRevision int64                     `json:"policy_revision"`
 	Profile        assessment.RequestProfile `json:"request_profile"`
+	Egress         assessment.Scope          `json:"egress_scope"`
 }
 
 // Session is the metadata the worker returns. It intentionally has no cookie,
@@ -101,10 +108,23 @@ type Session struct {
 	CreatedAt      time.Time `json:"created_at"`
 }
 
+// NetworkObservation is one secret-free request/response observation. It never
+// carries headers, bodies, cookies, or credentials.
+type NetworkObservation struct {
+	Method   string `json:"method"`
+	URL      string `json:"url"`
+	Status   int    `json:"status"`
+	Redirect bool   `json:"redirect"`
+	Blocked  bool   `json:"blocked"`
+}
+
 // Navigation is the secret-free outcome of one top-level navigation. The URL is
-// the final URL after redirects; cookies, headers, and bodies never cross the
-// wire.
+// the final URL after redirects; Requests carries bounded request/response
+// metadata observed while the navigation settled. Cookies, headers, and bodies
+// never cross the wire.
 type Navigation struct {
-	URL    string `json:"url"`
-	Status int    `json:"status"`
+	URL       string               `json:"url"`
+	Status    int                  `json:"status"`
+	Requests  []NetworkObservation `json:"requests"`
+	Truncated bool                 `json:"truncated"`
 }

@@ -22,7 +22,9 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Protocol, Set
 
-from .driver import DriverUnavailable
+from .driver import DriverUnavailable, NavigationBlocked
+from .egress import EgressPolicy
+from .network import NetworkObserver
 from .protocol import (
     Navigation,
     Session,
@@ -47,7 +49,9 @@ CONTEXT_OPTIONS: Dict[str, Any] = {
     "java_script_enabled": True,
     "locale": "en-US",
     "permissions": [],
-    "service_workers": "allow",
+    # Service workers can issue requests that route handlers cannot see, so the
+    # egress guard would be bypassable if they were allowed.
+    "service_workers": "block",
     "timezone_id": "UTC",
     "viewport": {"width": 1280, "height": 800},
 }
@@ -64,6 +68,32 @@ LAUNCH_ARGS = [
     "--no-default-browser-check",
     "--no-first-run",
 ]
+
+
+def _is_network_url(url: Any) -> bool:
+    return isinstance(url, str) and url.lower().startswith(("http://", "https://"))
+
+
+def _egress_handler(policy: EgressPolicy, observer: NetworkObserver) -> Callable[[Any], None]:
+    """Abort any in-browser request outside the authorized program scope.
+
+    Non-network schemes (``data:``, ``blob:``, ``about:``) never leave the
+    process, so they are left to Chromium. Requests from service workers are
+    excluded separately because route handlers cannot see them.
+    """
+
+    def handle(route: Any) -> None:
+        request = route.request
+        url = getattr(request, "url", "")
+        if _is_network_url(url) and not policy.allows(url):
+            is_navigation = getattr(request, "is_navigation_request", None)
+            top_level = bool(is_navigation()) if callable(is_navigation) else False
+            observer.on_blocked(request, top_level=top_level)
+            route.abort("blockedbyclient")
+            return
+        route.continue_()
+
+    return handle
 
 
 class BrowserRuntime(Protocol):
@@ -96,6 +126,8 @@ class ChromiumRuntime:
         self._browser: Any = None
         self._contexts: Dict[str, Any] = {}
         self._pages: Dict[str, Any] = {}
+        self._observers: Dict[str, NetworkObserver] = {}
+        self._policies: Dict[str, EgressPolicy] = {}
 
     def start(self) -> None:
         if self._browser is not None:
@@ -133,7 +165,12 @@ class ChromiumRuntime:
             options["extra_http_headers"] = profile.header_dict()
         context = self._browser.new_context(**options)
         try:
+            observer = NetworkObserver()
+            policy = EgressPolicy(session.request.egress)
+            context.route("**/*", _egress_handler(policy, observer))
             page = context.new_page()
+            page.on("response", observer.on_response)
+            page.on("requestfailed", observer.on_request_failed)
         except Exception:
             try:
                 context.close()
@@ -142,16 +179,44 @@ class ChromiumRuntime:
             raise
         self._contexts[session.session_id] = context
         self._pages[session.session_id] = page
+        self._observers[session.session_id] = observer
+        self._policies[session.session_id] = policy
 
     def navigate(self, session_id: str, url: str) -> Navigation:
         page = self._pages.get(session_id)
         if page is None:
             raise DriverUnavailable("no browser page exists for this session")
-        response = page.goto(
-            url, wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS
-        )
+        observer = self._observers.get(session_id)
+        policy = self._policies.get(session_id)
+        if policy is not None and not policy.allows(url):
+            raise NavigationBlocked(
+                "the navigation target is outside the authorized egress scope"
+            )
+        if observer is not None:
+            observer.reset()
+        try:
+            response = page.goto(
+                url, wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS
+            )
+        except Exception as exc:
+            if observer is not None and observer.blocked_top_level():
+                raise NavigationBlocked(
+                    "the navigation was blocked by the egress policy"
+                ) from exc
+            raise
+        final_url = str(page.url)
+        if policy is not None and not policy.allows(final_url):
+            raise NavigationBlocked(
+                "the navigation finished outside the authorized egress scope"
+            )
         status = int(response.status) if response is not None else 0
-        return Navigation(url=str(page.url), status=status)
+        requests, truncated = observer.snapshot() if observer is not None else ((), False)
+        return Navigation(
+            url=final_url,
+            status=status,
+            requests=requests,
+            truncated=truncated,
+        )
 
     def close_context(self, session_id: str) -> None:
         context = self._contexts.get(session_id)
@@ -160,6 +225,8 @@ class ChromiumRuntime:
         context.close()
         self._contexts.pop(session_id, None)
         self._pages.pop(session_id, None)
+        self._observers.pop(session_id, None)
+        self._policies.pop(session_id, None)
 
     def stop(self) -> None:
         for session_id in list(self._contexts):
@@ -168,6 +235,8 @@ class ChromiumRuntime:
             except Exception:
                 pass
         self._pages.clear()
+        self._observers.clear()
+        self._policies.clear()
         browser, playwright = self._browser, self._playwright
         self._browser = None
         self._playwright = None
