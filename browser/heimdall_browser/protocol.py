@@ -5,7 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping
 from urllib.parse import urlsplit
@@ -23,6 +23,8 @@ MAX_REQUEST_HEADERS = 16
 MAX_USER_AGENT_BYTES = 256
 MAX_HEADER_NAME_BYTES = 64
 MAX_HEADER_VALUE_BYTES = 512
+MAX_ACTION_SELECTOR_BYTES = 512
+MAX_ACTION_VALUE_BYTES = 1024
 
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SCOPE_HASH_PATTERN = re.compile(r"^[0-9a-f]{64}$")
@@ -40,6 +42,9 @@ _SESSION_KEYS = frozenset(
 _REQUEST_PROFILE_KEYS = frozenset({"user_agent", "headers"})
 _HEADER_KEYS = frozenset({"name", "value"})
 _NAVIGATION_KEYS = frozenset({"url"})
+_ACTION_KINDS = frozenset({"click", "fill", "submit"})
+_ACTION_BASE_KEYS = frozenset({"action", "selector"})
+_ACTION_FILL_KEYS = frozenset({"action", "selector", "value"})
 _EGRESS_SCOPE_KEYS = frozenset({"entries"})
 _EGRESS_ENTRY_KEYS = frozenset({"effect", "type", "value", "ports"})
 _EGRESS_EFFECTS = frozenset({"include", "exclude"})
@@ -182,6 +187,43 @@ class Navigation:
         return {
             "url": self.url,
             "status": self.status,
+            "requests": [request.to_dict() for request in self.requests],
+            "truncated": self.truncated,
+        }
+
+
+@dataclass(frozen=True)
+class Action:
+    """One authorized page interaction.
+
+    ``value`` is the text typed by ``fill``. It is commonly a credential, so it
+    is excluded from the dataclass repr and never returned in any response or
+    written to a log.
+    """
+
+    kind: str
+    selector: str
+    value: str = field(default="", repr=False)
+
+
+@dataclass(frozen=True)
+class ActionOutcome:
+    """Secret-free outcome of one page interaction.
+
+    ``navigated`` reports whether the action caused a document navigation.
+    ``requests`` carries the same bounded, secret-free observations as a
+    navigation; the action selector and fill value are never echoed.
+    """
+
+    url: str
+    navigated: bool
+    requests: tuple[ObservedRequest, ...] = ()
+    truncated: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "url": self.url,
+            "navigated": self.navigated,
             "requests": [request.to_dict() for request in self.requests],
             "truncated": self.truncated,
         }
@@ -421,6 +463,49 @@ def validate_navigation_url(url: Any) -> str:
     if parts.username is not None or parts.password is not None:
         raise ValidationError("url must not include credentials")
     return url
+
+
+def parse_action_request(payload: Any) -> Action:
+    body = _require_object(payload)
+    kind = body.get("action")
+    if kind not in _ACTION_KINDS:
+        raise ValidationError("action must be click, fill, or submit")
+    expected = _ACTION_FILL_KEYS if kind == "fill" else _ACTION_BASE_KEYS
+    if set(body) != expected:
+        raise ValidationError("action body has unexpected fields for the requested action")
+    selector = _action_selector(body.get("selector"))
+    value = ""
+    if kind == "fill":
+        value = _action_value(body.get("value"))
+    return Action(kind=kind, selector=selector, value=value)
+
+
+def _action_selector(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValidationError("selector must be a string")
+    if not 1 <= len(value) <= MAX_ACTION_SELECTOR_BYTES:
+        raise ValidationError(
+            f"selector must be between 1 and {MAX_ACTION_SELECTOR_BYTES} bytes"
+        )
+    if value != value.strip(" "):
+        raise ValidationError("selector must not have leading or trailing spaces")
+    for character in value:
+        if not 0x20 <= ord(character) <= 0x7E:
+            raise ValidationError("selector must contain printable ASCII bytes only")
+    return value
+
+
+def _action_value(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValidationError("value must be a string")
+    if len(value) > MAX_ACTION_VALUE_BYTES:
+        raise ValidationError(
+            f"value must be at most {MAX_ACTION_VALUE_BYTES} bytes"
+        )
+    for character in value:
+        if not 0x20 <= ord(character) <= 0x7E:
+            raise ValidationError("value must contain printable ASCII bytes only")
+    return value
 
 
 def _reject_constant(value: str) -> None:

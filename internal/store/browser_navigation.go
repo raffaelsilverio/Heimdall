@@ -60,6 +60,22 @@ func (s *Store) AuthorizeBrowserNavigation(ctx context.Context, sessionID, targe
 }
 
 func loadAuthorizedNavigationState(ctx context.Context, tx *sql.Tx, sessionID, target string, now time.Time) (BrowserSession, assessment.Program, assessment.RequestProfile, error) {
+	session, program, profile, err := loadAuthorizedBrowserSessionState(ctx, tx, sessionID, now)
+	if err != nil {
+		return BrowserSession{}, assessment.Program{}, assessment.RequestProfile{}, err
+	}
+	if !program.Scope.AllowsActiveURL(target) {
+		return BrowserSession{}, assessment.Program{}, assessment.RequestProfile{},
+			fmt.Errorf("navigation target %q is outside the program's active scope", target)
+	}
+	return session, program, profile, nil
+}
+
+// loadAuthorizedBrowserSessionState revalidates the chain every interaction
+// needs: open session, active unexpired program, unchanged scope and data-access
+// revision, and the mandatory request profile. Callers add their own target
+// checks on top.
+func loadAuthorizedBrowserSessionState(ctx context.Context, tx *sql.Tx, sessionID string, now time.Time) (BrowserSession, assessment.Program, assessment.RequestProfile, error) {
 	session, err := loadBrowserSession(ctx, tx, sessionID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return BrowserSession{}, assessment.Program{}, assessment.RequestProfile{},
@@ -92,10 +108,6 @@ func loadAuthorizedNavigationState(ctx context.Context, tx *sql.Tx, sessionID, t
 		return BrowserSession{}, assessment.Program{}, assessment.RequestProfile{},
 			errors.New("the program data access policy changed since the browser session opened")
 	}
-	if !program.Scope.AllowsActiveURL(target) {
-		return BrowserSession{}, assessment.Program{}, assessment.RequestProfile{},
-			fmt.Errorf("navigation target %q is outside the program's active scope", target)
-	}
 	profile, err := loadProgramRequestProfile(ctx, tx, session.ProgramID)
 	if err != nil {
 		return BrowserSession{}, assessment.Program{}, assessment.RequestProfile{},
@@ -107,10 +119,14 @@ func loadAuthorizedNavigationState(ctx context.Context, tx *sql.Tx, sessionID, t
 // VerifyBrowserNavigationOutcome rejects a navigation that finished outside the
 // authorized scope, for example after an unapproved redirect.
 func (navigation BrowserNavigation) VerifyBrowserNavigationOutcome(finalURL string) error {
+	return verifyBrowserOutcome(navigation.Program, finalURL)
+}
+
+func verifyBrowserOutcome(program assessment.Program, finalURL string) error {
 	if err := validateBrowserNavigationTarget(finalURL); err != nil {
 		return err
 	}
-	if !navigation.Program.Scope.AllowsActiveURL(finalURL) {
+	if !program.Scope.AllowsActiveURL(finalURL) {
 		return fmt.Errorf("browser finished on %q, outside the program's active scope", finalURL)
 	}
 	return nil

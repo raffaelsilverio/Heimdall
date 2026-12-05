@@ -52,6 +52,7 @@ func newBrowserSessionCommand() *cobra.Command {
 		newBrowserSessionOpenCommand(),
 		newBrowserSessionListCommand(),
 		newBrowserSessionNavigateCommand(),
+		newBrowserSessionActCommand(),
 		newBrowserSessionCloseCommand(),
 	)
 	return command
@@ -205,23 +206,107 @@ func newBrowserSessionNavigateCommand() *cobra.Command {
 	return command
 }
 
-func printBrowserNavigation(cmd *cobra.Command, navigation browser.Navigation, jsonOutput bool) error {
-	if jsonOutput {
-		encoded, err := json.MarshalIndent(navigation, "", "  ")
-		if err != nil {
-			return fmt.Errorf("encode browser navigation: %w", err)
+func newBrowserSessionActCommand() *cobra.Command {
+	var connection browserConnectionFlags
+	var actionKind, selector, value string
+	var jsonOutput bool
+	command := &cobra.Command{
+		Use:   "act <session-id>",
+		Short: "Click, fill, or submit an element in an authorized session",
+		Long: "The interaction runs on the session's current page after the full session chain is " +
+			"revalidated. The worker enforces its egress guard on the current page and on any " +
+			"navigation the action triggers; a fill value is sent to the browser only and is never " +
+			"printed or persisted.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			action, err := browserActionFromFlags(cmd, actionKind, selector, value)
+			if err != nil {
+				return err
+			}
+			return withProgramStore(cmd, func(database *store.Store) error {
+				authorization, err := database.AuthorizeBrowserAction(cmd.Context(), args[0], time.Now().UTC())
+				if err != nil {
+					return err
+				}
+				client, err := connection.client()
+				if err != nil {
+					return err
+				}
+				outcome, err := client.Act(cmd.Context(), authorization.Session.ID, action)
+				if err != nil {
+					if errors.Is(err, browser.ErrEgressBlocked) {
+						return closeEscapedBrowserSession(cmd, database, client, authorization.Session.ID, err)
+					}
+					return err
+				}
+				if err := authorization.VerifyBrowserActionOutcome(outcome.URL); err != nil {
+					return closeEscapedBrowserSession(cmd, database, client, authorization.Session.ID, err)
+				}
+				return printBrowserAction(cmd, outcome, jsonOutput)
+			})
+		},
+	}
+	connection.bind(command)
+	command.Flags().StringVar(&actionKind, "action", "", "Interaction to perform: click, fill, or submit")
+	command.Flags().StringVar(&selector, "selector", "", "CSS selector for the target element")
+	command.Flags().StringVar(&value, "value", "", "Text to type; required for fill and invalid otherwise")
+	command.Flags().BoolVar(&jsonOutput, "json", false, "Emit the action outcome as JSON")
+	_ = command.MarkFlagRequired("action")
+	_ = command.MarkFlagRequired("selector")
+	return command
+}
+
+func browserActionFromFlags(cmd *cobra.Command, kind, selector, value string) (browser.ActionRequest, error) {
+	action := browser.ActionRequest{Action: kind, Selector: selector}
+	switch kind {
+	case browser.ActionFill:
+		if !cmd.Flags().Changed("value") {
+			return browser.ActionRequest{}, errors.New("--value is required for fill")
 		}
-		_, err = fmt.Fprintln(cmd.OutOrStdout(), string(encoded))
+		action.Value = value
+	case browser.ActionClick, browser.ActionSubmit:
+		if cmd.Flags().Changed("value") {
+			return browser.ActionRequest{}, errors.New("--value is only valid for fill")
+		}
+	default:
+		return browser.ActionRequest{}, errors.New("--action must be click, fill, or submit")
+	}
+	if err := browser.ValidateActionRequest(action); err != nil {
+		return browser.ActionRequest{}, err
+	}
+	return action, nil
+}
+
+func printBrowserAction(cmd *cobra.Command, outcome browser.ActionOutcome, jsonOutput bool) error {
+	text := fmt.Sprintf("URL: %s\nNavigated: %t\nRequests: %d\n",
+		outcome.URL, outcome.Navigated, len(outcome.Requests))
+	if outcome.Truncated {
+		text += "Truncated: true\n"
+	}
+	return printBrowserResult(cmd, outcome, "browser action", text, jsonOutput)
+}
+
+func printBrowserNavigation(cmd *cobra.Command, navigation browser.Navigation, jsonOutput bool) error {
+	text := fmt.Sprintf("URL: %s\nStatus: %d\nRequests: %d\n",
+		navigation.URL, navigation.Status, len(navigation.Requests))
+	if navigation.Truncated {
+		text += "Truncated: true\n"
+	}
+	return printBrowserResult(cmd, navigation, "browser navigation", text, jsonOutput)
+}
+
+// printBrowserResult renders one worker outcome, as JSON or as preformatted
+// text, so navigation and action output cannot drift apart.
+func printBrowserResult[T any](cmd *cobra.Command, value T, label, text string, jsonOutput bool) error {
+	if !jsonOutput {
+		_, err := fmt.Fprint(cmd.OutOrStdout(), text)
 		return err
 	}
-	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "URL: %s\nStatus: %d\nRequests: %d\n",
-		navigation.URL, navigation.Status, len(navigation.Requests)); err != nil {
-		return err
+	encoded, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode %s: %w", label, err)
 	}
-	if !navigation.Truncated {
-		return nil
-	}
-	_, err := fmt.Fprintln(cmd.OutOrStdout(), "Truncated: true")
+	_, err = fmt.Fprintln(cmd.OutOrStdout(), string(encoded))
 	return err
 }
 
@@ -238,10 +323,10 @@ func closeEscapedBrowserSession(cmd *cobra.Command, database *store.Store, clien
 		recordErr = err
 	}
 	if closeErr != nil || recordErr != nil {
-		return fmt.Errorf("browser navigation left the authorized scope; closing session %s also failed: %w",
+		return fmt.Errorf("browser session left the authorized scope; closing session %s also failed: %w",
 			sessionID, errors.Join(cause, closeErr, recordErr))
 	}
-	return fmt.Errorf("browser navigation left the authorized scope; session %s was closed: %w", sessionID, cause)
+	return fmt.Errorf("browser session left the authorized scope; session %s was closed: %w", sessionID, cause)
 }
 
 func newBrowserSessionCloseCommand() *cobra.Command {

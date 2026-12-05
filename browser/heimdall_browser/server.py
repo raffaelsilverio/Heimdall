@@ -21,6 +21,7 @@ from .protocol import (
     ValidationError,
     decode_json,
     error_payload,
+    parse_action_request,
     parse_navigation_request,
     parse_session_request,
 )
@@ -116,6 +117,12 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 navigation = self.worker.manager.navigate(session_id, target)
                 self._respond(HTTPStatus.OK, navigation.to_dict(), route)
                 return
+            if method == "POST" and route == "session" and action == "act":
+                payload = decode_json(self._read_body())
+                interaction = parse_action_request(payload)
+                outcome = self.worker.manager.act(session_id, interaction)
+                self._respond(HTTPStatus.OK, outcome.to_dict(), route)
+                return
             if method == "DELETE" and route == "session":
                 self.worker.manager.close(session_id)
                 self._respond(HTTPStatus.NO_CONTENT, None, route)
@@ -179,8 +186,8 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             segments = parts.path[len(prefix) :].split("/")
             if len(segments) == 1 and segments[0]:
                 return "session", segments[0], ""
-            if len(segments) == 2 and segments[0] and segments[1] == "navigate":
-                return "session", segments[0], "navigate"
+            if len(segments) == 2 and segments[0] and segments[1] in ("navigate", "act"):
+                return "session", segments[0], segments[1]
         raise _NotFound
 
     def _read_body(self) -> bytes:

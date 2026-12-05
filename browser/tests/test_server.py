@@ -5,7 +5,12 @@ import json
 import threading
 import unittest
 
-from heimdall_browser.protocol import PROTOCOL_VERSION, Navigation
+from heimdall_browser.protocol import (
+    PROTOCOL_VERSION,
+    Action,
+    ActionOutcome,
+    Navigation,
+)
 from heimdall_browser.server import WorkerHTTPServer
 from heimdall_browser.sessions import SessionManager
 
@@ -28,6 +33,7 @@ class FakeDriver:
 
     def __init__(self) -> None:
         self.navigations: list[tuple[str, str]] = []
+        self.actions: list[tuple[str, Action]] = []
 
     def available(self) -> bool:
         return True
@@ -38,6 +44,12 @@ class FakeDriver:
     def navigate(self, session_id: str, url: str) -> Navigation:
         self.navigations.append((session_id, url))
         return Navigation(url=url, status=200)
+
+    def act(self, session_id: str, action: Action) -> ActionOutcome:
+        self.actions.append((session_id, action))
+        return ActionOutcome(
+            url="https://app.example.test/dashboard", navigated=True
+        )
 
     def close(self, session_id: str) -> None:
         return None
@@ -168,6 +180,53 @@ class WorkerServerTests(unittest.TestCase):
                 self.assertEqual(status, 400, payload)
                 self.assertNotIn(b"passwd", payload)
                 self.assertNotIn(b"alert", payload)
+
+    def test_actions_never_return_the_selector_or_fill_value(self) -> None:
+        session = self.open_session()
+        value = "s3cret-marker"
+        body = json.dumps(
+            {"action": "fill", "selector": "#password", "value": value}
+        ).encode()
+        status, headers, payload = self.call(
+            "POST", f"/v1/sessions/{session['session_id']}/act", body
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(
+            json.loads(payload),
+            {
+                "url": "https://app.example.test/dashboard",
+                "navigated": True,
+                "requests": [],
+                "truncated": False,
+            },
+        )
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        self.assertNotIn(value.encode(), payload)
+        self.assertNotIn(b"#password", payload)
+        self.assertEqual(len(self.driver.actions), 1)
+        recorded = self.driver.actions[0][1]
+        self.assertEqual((recorded.kind, recorded.selector, recorded.value),
+                         ("fill", "#password", value))
+
+        invalid = [
+            b"not json",
+            b"{}",
+            b'{"action":"press","selector":"#login"}',
+            b'{"action":"fill","selector":"#login"}',
+            b'{"action":"click","selector":"#login","value":"x"}',
+            b'{"action":"fill","selector":"#login","value":"bad\\nvalue"}',
+        ]
+        for raw in invalid:
+            with self.subTest(raw=raw):
+                status, _, payload = self.call(
+                    "POST", f"/v1/sessions/{session['session_id']}/act", raw
+                )
+                self.assertEqual(status, 400, payload)
+                self.assertNotIn(b"bad", payload)
+
+        status, _, payload = self.call("POST", "/v1/sessions/unknown/act", body)
+        self.assertEqual(status, 404, payload)
+        self.assertEqual(json.loads(payload)["error"]["code"], "session_not_found")
 
     def test_duplicate_session_is_rejected(self) -> None:
         self.open_session()

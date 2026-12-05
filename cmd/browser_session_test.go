@@ -18,17 +18,22 @@ import (
 )
 
 type browserWorkerStub struct {
-	server         *httptest.Server
-	token          string
-	mutex          sync.Mutex
-	opens          int
-	closes         int
-	navigations    int
-	lastOpen       browser.SessionRequest
-	lastNavigation browser.Navigation
-	navigateURL    string
-	navigateStatus int
-	returnErr      int
+	server          *httptest.Server
+	token           string
+	mutex           sync.Mutex
+	opens           int
+	closes          int
+	navigations     int
+	actions         int
+	lastOpen        browser.SessionRequest
+	lastNavigation  browser.Navigation
+	lastAction      browser.ActionRequest
+	navigateURL     string
+	navigateStatus  int
+	actionURL       string
+	actionStatus    int
+	actionNavigated bool
+	returnErr       int
 }
 
 func newBrowserWorkerStub(t *testing.T, token string) *browserWorkerStub {
@@ -90,6 +95,34 @@ func newBrowserWorkerStub(t *testing.T, token string) *browserWorkerStub {
 			stub.mutex.Unlock()
 			response.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(response).Encode(browser.Navigation{URL: finalURL, Status: status})
+		case request.Method == http.MethodPost && strings.HasSuffix(request.URL.Path, "/act"):
+			var input browser.ActionRequest
+			if err := json.NewDecoder(request.Body).Decode(&input); err != nil {
+				t.Errorf("decode action request: %v", err)
+				response.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			stub.mutex.Lock()
+			stub.actions++
+			stub.lastAction = input
+			finalURL := stub.actionURL
+			navigated := stub.actionNavigated
+			status := stub.actionStatus
+			stub.mutex.Unlock()
+			if status != 0 {
+				response.WriteHeader(status)
+				_, _ = response.Write([]byte(`{"error":{"code":"action_failed","message":"failed"}}`))
+				return
+			}
+			if finalURL == "" {
+				finalURL = "https://cli.example.test/dashboard"
+			}
+			response.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(response).Encode(browser.ActionOutcome{
+				URL:       finalURL,
+				Navigated: navigated,
+				Requests:  []browser.NetworkObservation{},
+			})
 		case request.Method == http.MethodDelete && strings.HasPrefix(request.URL.Path, "/v1/sessions/"):
 			stub.mutex.Lock()
 			stub.closes++
@@ -125,6 +158,20 @@ func (stub *browserWorkerStub) setFinalURL(finalURL string) {
 	stub.mutex.Lock()
 	defer stub.mutex.Unlock()
 	stub.navigateURL = finalURL
+}
+
+func (stub *browserWorkerStub) actionState() (int, browser.ActionRequest) {
+	stub.mutex.Lock()
+	defer stub.mutex.Unlock()
+	return stub.actions, stub.lastAction
+}
+
+func (stub *browserWorkerStub) setAction(finalURL string, navigated bool, status int) {
+	stub.mutex.Lock()
+	defer stub.mutex.Unlock()
+	stub.actionURL = finalURL
+	stub.actionNavigated = navigated
+	stub.actionStatus = status
 }
 
 func createBrowserTestProgram(t *testing.T, home string) (string, string) {

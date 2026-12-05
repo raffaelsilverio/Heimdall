@@ -53,6 +53,9 @@ var (
 	// ErrEgressBlocked reports a navigation the worker refused because the
 	// target or a redirect left the program's active scope.
 	ErrEgressBlocked = errors.New("browser worker blocked navigation outside the program scope")
+	// ErrActionFailed reports an interaction the worker could not complete,
+	// for example a selector that never became actionable.
+	ErrActionFailed = errors.New("browser worker could not complete the action")
 )
 
 // APIError is an unmapped worker response. It never contains the response body.

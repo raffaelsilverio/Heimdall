@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from .protocol import Navigation, Session
+from .protocol import Action, ActionOutcome, Navigation, Session
 
 
 class DriverUnavailable(Exception):
@@ -18,6 +18,10 @@ class DriverUnavailable(Exception):
 
 class NavigationBlocked(Exception):
     """Raised when the worker's egress policy blocks a top-level navigation."""
+
+
+class ActionFailed(Exception):
+    """Raised when the browser cannot complete an interaction on the page."""
 
 
 class Driver(Protocol):
@@ -31,6 +35,9 @@ class Driver(Protocol):
         ...
 
     def navigate(self, session_id: str, url: str) -> Navigation:
+        ...
+
+    def act(self, session_id: str, action: Action) -> ActionOutcome:
         ...
 
     def close(self, session_id: str) -> None:
@@ -53,6 +60,9 @@ class UnavailableDriver:
         raise DriverUnavailable("the Playwright driver is not enabled")
 
     def navigate(self, session_id: str, url: str) -> Navigation:
+        raise DriverUnavailable("the Playwright driver is not enabled")
+
+    def act(self, session_id: str, action: Action) -> ActionOutcome:
         raise DriverUnavailable("the Playwright driver is not enabled")
 
     def close(self, session_id: str) -> None:

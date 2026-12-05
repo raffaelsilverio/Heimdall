@@ -4,9 +4,12 @@ import unittest
 from datetime import datetime, timezone
 
 from heimdall_browser.protocol import (
+    MAX_ACTION_SELECTOR_BYTES,
+    MAX_ACTION_VALUE_BYTES,
     Session,
     ValidationError,
     decode_json,
+    parse_action_request,
     parse_egress_scope,
     parse_navigation_request,
     parse_request_profile,
@@ -278,6 +281,66 @@ class ParseNavigationRequestTests(unittest.TestCase):
             with self.subTest(url=url):
                 with self.assertRaises(ValidationError):
                     validate_navigation_url(url)
+
+
+class ParseActionRequestTests(unittest.TestCase):
+    def test_accepts_click_fill_and_submit(self) -> None:
+        click = parse_action_request({"action": "click", "selector": "#login"})
+        self.assertEqual((click.kind, click.selector, click.value), ("click", "#login", ""))
+
+        fill = parse_action_request(
+            {"action": "fill", "selector": "input[name=user]", "value": "alice"}
+        )
+        self.assertEqual((fill.kind, fill.selector, fill.value),
+                         ("fill", "input[name=user]", "alice"))
+
+        empty = parse_action_request(
+            {"action": "fill", "selector": "#token", "value": ""}
+        )
+        self.assertEqual(empty.value, "")
+
+        submit = parse_action_request({"action": "submit", "selector": "form#login"})
+        self.assertEqual((submit.kind, submit.selector), ("submit", "form#login"))
+
+    def test_fill_value_is_hidden_from_repr(self) -> None:
+        action = parse_action_request(
+            {"action": "fill", "selector": "#password", "value": "s3cret-marker"}
+        )
+        self.assertNotIn("s3cret-marker", repr(action))
+
+    def test_rejects_unknown_or_ambiguous_bodies(self) -> None:
+        cases = [
+            [],
+            "click",
+            {},
+            {"action": "press", "selector": "#login"},
+            {"action": "click"},
+            {"action": "click", "selector": "#login", "value": "x"},
+            {"action": "fill", "selector": "#login"},
+            {"action": "fill", "selector": "#login", "value": "x", "extra": True},
+            {"action": "submit", "selector": "#login", "value": "x"},
+            {"action": "click", "selector": ""},
+            {"action": "click", "selector": " #login"},
+            {"action": "click", "selector": "#login "},
+            {"action": "click", "selector": "#login\n"},
+            {"action": "click", "selector": "#lógin"},
+            {"action": "click", "selector": "#" + "a" * MAX_ACTION_SELECTOR_BYTES},
+            {"action": "fill", "selector": "#login", "value": "x" * (MAX_ACTION_VALUE_BYTES + 1)},
+            {"action": "fill", "selector": "#login", "value": "pass\nword"},
+            {"action": "fill", "selector": "#login", "value": "café"},
+            {"action": "fill", "selector": "#login", "value": 7},
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValidationError):
+                    parse_action_request(payload)
+
+    def test_errors_never_echo_the_fill_value(self) -> None:
+        with self.assertRaises(ValidationError) as captured:
+            parse_action_request(
+                {"action": "fill", "selector": "#login", "value": "s3cret\nmarker"}
+            )
+        self.assertNotIn("s3cret", str(captured.exception))
 
 
 class DecodeJSONTests(unittest.TestCase):

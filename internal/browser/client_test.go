@@ -284,6 +284,7 @@ func TestClientMapsWorkerErrors(t *testing.T) {
 		{status: http.StatusConflict, want: ErrSessionExists},
 		{status: http.StatusTooManyRequests, want: ErrSessionLimit},
 		{status: http.StatusPreconditionFailed, want: ErrEgressBlocked},
+		{status: http.StatusUnprocessableEntity, want: ErrActionFailed},
 		{status: http.StatusBadGateway, want: ErrDriverFailure},
 		{status: http.StatusServiceUnavailable, want: ErrDriverUnavailable},
 	}

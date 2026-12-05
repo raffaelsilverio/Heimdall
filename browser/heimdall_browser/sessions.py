@@ -13,8 +13,15 @@ import uuid
 from datetime import datetime, timezone
 from typing import Callable, Dict
 
-from .driver import Driver, DriverUnavailable, NavigationBlocked
-from .protocol import PROTOCOL_VERSION, Navigation, Session, SessionRequest
+from .driver import ActionFailed, Driver, DriverUnavailable, NavigationBlocked
+from .protocol import (
+    PROTOCOL_VERSION,
+    Action,
+    ActionOutcome,
+    Navigation,
+    Session,
+    SessionRequest,
+)
 
 MIN_SESSIONS = 1
 MAX_SESSIONS = 32
@@ -54,6 +61,11 @@ class DriverUnavailableError(SessionError):
 class NavigationBlockedError(SessionError):
     code = "egress_blocked"
     status = 412
+
+
+class ActionFailedError(SessionError):
+    code = "action_failed"
+    status = 422
 
 
 def _utc_now() -> datetime:
@@ -164,6 +176,25 @@ class SessionManager:
             raise
         except Exception as exc:  # pragma: no cover - re-raised with a safe code
             raise DriverFailure("the browser driver could not navigate") from exc
+
+    def act(self, session_id: str, action: Action) -> ActionOutcome:
+        with self._lock:
+            if self._closed:
+                raise DriverUnavailableError("the browser worker is shutting down")
+            if session_id not in self._sessions:
+                raise SessionNotFound("session not found")
+        try:
+            return self._driver.act(session_id, action)
+        except NavigationBlocked as exc:
+            raise NavigationBlockedError(str(exc)) from exc
+        except ActionFailed as exc:
+            raise ActionFailedError(str(exc)) from exc
+        except DriverUnavailable as exc:
+            raise DriverUnavailableError(str(exc)) from exc
+        except SessionError:
+            raise
+        except Exception as exc:  # pragma: no cover - re-raised with a safe code
+            raise DriverFailure("the browser driver could not complete the action") from exc
 
     def close(self, session_id: str) -> None:
         with self._lock:

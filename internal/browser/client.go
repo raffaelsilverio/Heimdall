@@ -210,10 +210,14 @@ func validateNavigation(navigation Navigation) error {
 	if navigation.Status < 0 || navigation.Status > 599 {
 		return fmt.Errorf("%w: invalid navigation status", ErrProtocol)
 	}
-	if len(navigation.Requests) > MaxNavigationObservations {
+	return validateObservations(navigation.Requests)
+}
+
+func validateObservations(observations []NetworkObservation) error {
+	if len(observations) > MaxNavigationObservations {
 		return fmt.Errorf("%w: too many network observations", ErrProtocol)
 	}
-	for _, observation := range navigation.Requests {
+	for _, observation := range observations {
 		if !methodPattern.MatchString(observation.Method) {
 			return fmt.Errorf("%w: invalid observed method", ErrProtocol)
 		}
@@ -300,6 +304,8 @@ func workerError(status int, raw []byte) error {
 		return ErrSessionLimit
 	case http.StatusPreconditionFailed:
 		return ErrEgressBlocked
+	case http.StatusUnprocessableEntity:
+		return ErrActionFailed
 	case http.StatusBadGateway:
 		return ErrDriverFailure
 	case http.StatusServiceUnavailable:

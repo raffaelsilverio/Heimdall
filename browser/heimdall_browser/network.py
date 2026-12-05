@@ -36,7 +36,7 @@ def _blocked_by_client(failure: Any) -> bool:
     return isinstance(text, str) and "err_blocked_by_client" in text.lower()
 
 
-def _sanitize_url(url: Any) -> Optional[str]:
+def sanitize_url(url: Any) -> Optional[str]:
     """Return an http(s) URL with credentials, query, and fragment removed.
 
     Query strings routinely carry tokens or identifiers, so observations keep
@@ -91,7 +91,7 @@ class NetworkObserver:
             method = response.request.method
         except Exception:  # noqa: BLE001 - a closed page can raise anything
             return
-        sanitized = _sanitize_url(url)
+        sanitized = sanitize_url(url)
         if sanitized is None or not 0 <= status <= 599:
             return
         if not isinstance(method, str) or not _METHOD_PATTERN.fullmatch(method):
@@ -114,7 +114,7 @@ class NetworkObserver:
         if _blocked_by_client(getattr(request, "failure", None)):
             # The route handler already recorded this request as blocked.
             return
-        sanitized = _sanitize_url(url)
+        sanitized = sanitize_url(url)
         if sanitized is None:
             return
         if not isinstance(method, str) or not _METHOD_PATTERN.fullmatch(method):
@@ -129,7 +129,7 @@ class NetworkObserver:
             method = request.method
         except Exception:  # noqa: BLE001 - a closed page can raise anything
             return
-        sanitized = _sanitize_url(url)
+        sanitized = sanitize_url(url)
         if sanitized is None:
             return
         if not isinstance(method, str) or not _METHOD_PATTERN.fullmatch(method):

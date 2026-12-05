@@ -4,8 +4,14 @@ import unittest
 import uuid
 from datetime import datetime, timezone
 
-from heimdall_browser.driver import DriverUnavailable, NavigationBlocked
+from heimdall_browser.driver import (
+    ActionFailed,
+    DriverUnavailable,
+    NavigationBlocked,
+)
 from heimdall_browser.protocol import (
+    Action,
+    ActionOutcome,
     EgressEntry,
     Navigation,
     RequestProfile,
@@ -13,6 +19,7 @@ from heimdall_browser.protocol import (
     SessionRequest,
 )
 from heimdall_browser.sessions import (
+    ActionFailedError,
     DriverFailure,
     DriverUnavailableError,
     NavigationBlockedError,
@@ -41,6 +48,9 @@ class FakeDriver:
         self.fail_navigate = False
         self.blocked_navigate = False
         self.navigations: list[tuple[str, str]] = []
+        self.fail_act = False
+        self.blocked_act = False
+        self.actions: list[tuple[str, Action]] = []
 
     def available(self) -> bool:
         return self.is_available
@@ -57,6 +67,14 @@ class FakeDriver:
             raise RuntimeError("navigate failed")
         self.navigations.append((session_id, url))
         return Navigation(url=url, status=200)
+
+    def act(self, session_id: str, action: Action) -> ActionOutcome:
+        if self.blocked_act:
+            raise NavigationBlocked("blocked")
+        if self.fail_act:
+            raise ActionFailed("action failed")
+        self.actions.append((session_id, action))
+        return ActionOutcome(url="https://app.example.test/", navigated=False)
 
     def close(self, session_id: str) -> None:
         if self.fail_close:
@@ -183,6 +201,32 @@ class SessionManagerTests(unittest.TestCase):
             manager.navigate(
                 "00000000-0000-4000-8000-000000000000", "https://app.example.test/"
             )
+
+    def test_actions_require_a_live_session_and_map_driver_errors(self) -> None:
+        manager, driver = self.manager()
+        session = manager.open(request())
+        action = Action(kind="click", selector="#login")
+        outcome = manager.act(session.session_id, action)
+        self.assertEqual(outcome.url, "https://app.example.test/")
+        self.assertEqual(driver.actions, [(session.session_id, action)])
+
+        driver.fail_act = True
+        with self.assertRaises(ActionFailedError) as failed:
+            manager.act(session.session_id, action)
+        self.assertEqual(failed.exception.code, "action_failed")
+        self.assertEqual(failed.exception.status, 422)
+
+        driver.blocked_act = True
+        with self.assertRaises(NavigationBlockedError):
+            manager.act(session.session_id, action)
+
+        manager.close(session.session_id)
+        with self.assertRaises(SessionNotFound):
+            manager.act(session.session_id, action)
+
+        manager.close_all()
+        with self.assertRaises(DriverUnavailableError):
+            manager.act(session.session_id, action)
 
     def test_close_all_releases_sessions(self) -> None:
         manager, driver = self.manager()

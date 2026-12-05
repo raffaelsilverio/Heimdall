@@ -7,12 +7,13 @@ browser sessions for identities the core has already authorized.
 ## Status
 
 The worker protocol, loopback server, session isolation, the opt-in
-Playwright/Chromium driver and authorized top-level navigation are implemented.
-The driver is **disabled by default**: unless the worker is started with
-`--driver playwright` (or `HEIMDALL_BROWSER_DRIVER=playwright`), `/healthz`
-reports `available: false` and every session or navigation request fails closed
-with HTTP 503. The test suite exercises the protocol, session lifecycle,
-navigation and driver control flow with a fake runtime; it never imports
+Playwright/Chromium driver, authorized top-level navigation, and bounded page
+interactions (click, fill, submit) are implemented. The driver is **disabled by
+default**: unless the worker is started with `--driver playwright` (or
+`HEIMDALL_BROWSER_DRIVER=playwright`), `/healthz` reports `available: false` and
+every session, navigation, or interaction request fails closed with HTTP 503.
+The test suite exercises the protocol, session lifecycle, navigation, page
+interactions, and driver control flow with a fake runtime; it never imports
 Playwright or launches a browser. A real-Chromium smoke test covers the session
 lifecycle and one navigation against a local page.
 
@@ -54,6 +55,7 @@ storage state, or credentials.
 | `POST` | `/v1/sessions` | Open one session for a program/test-account pair |
 | `GET` | `/v1/sessions/{id}` | Read session metadata |
 | `POST` | `/v1/sessions/{id}/navigate` | Navigate the session's page to one URL |
+| `POST` | `/v1/sessions/{id}/act` | Click, fill, or submit one element on the current page |
 | `DELETE` | `/v1/sessions/{id}` | Close the session and its browser context |
 
 `POST /v1/sessions` accepts exactly:
@@ -137,6 +139,47 @@ blocks the top-level navigation or a redirect, `/navigate` returns `412` with
 code `egress_blocked`; the core maps it to `browser.ErrEgressBlocked` and closes
 both the worker context and the durable session.
 
+`POST /v1/sessions/{id}/act` accepts exactly one of:
+
+```json
+{"action": "click", "selector": "#login"}
+{"action": "submit", "selector": "form#login"}
+{"action": "fill", "selector": "#password", "value": "test-password"}
+```
+
+`action` is `click`, `fill`, or `submit`; any other field combination is
+rejected. Selectors are 1–512 printable ASCII bytes without leading or trailing
+spaces. A fill value is at most 1024 printable ASCII bytes, may be empty, and is
+never returned in a response, included in an observation, or written to a log.
+`submit` resolves the selector to a `<form>` and uses `requestSubmit()` so the
+page's own validation and submit handlers run; a submission that does not
+navigate is still a successful action.
+
+The response reuses the navigation outcome shape without the HTTP status:
+
+```json
+{
+  "url": "https://app.example.test/dashboard",
+  "navigated": true,
+  "requests": [
+    {"method": "POST", "url": "https://app.example.test/login", "status": 302, "redirect": true, "blocked": false}
+  ],
+  "truncated": false
+}
+```
+
+`navigated` reports whether the action changed the page URL. The selector and
+fill value are never echoed. The reported `url` is reduced to scheme, host, port,
+and path: query strings and fragments are dropped, so a GET form submission
+cannot echo a filled value back through the outcome. Before acting, the worker
+requires the current page to be inside the egress scope; an `about:blank` page
+fails with `422` rather than being treated as an escape. Any navigation the
+action triggers goes through the same route guard and observations as
+`/navigate`. If the current page is outside the scope, if the guard blocks the
+action, or if the page finishes outside the scope, `/act` returns `412
+egress_blocked` and the core closes the session. A selector that never becomes
+actionable returns `422` with code `action_failed`.
+
 ## Security invariants
 
 - Loopback-only listener, bearer token on every request, constant-time compare.
@@ -157,16 +200,24 @@ both the worker context and the durable session.
   before any bytes leave the process, and the abort is recorded as a secret-free
   observation. Non-network schemes stay local. Service workers are blocked so
   they cannot bypass the guard.
+- Known gap: WebSocket handshakes (`ws://`/`wss://`) are not yet intercepted by
+  the HTTP route guard. Until a dedicated WebSocket guard lands, treat WebSocket
+  egress as outside the current containment guarantee.
 - Navigation accepts only absolute `http`/`https` URLs without credentials,
   control bytes, or backslashes. The wait strategy and timeout are fixed in
   code, and the response carries only the final URL, status, and bounded
   request/response metadata (method, URL, status, redirect, blocked): no
   cookies, headers, bodies, storage state, or credentials.
-- The core revalidates the whole chain before every navigation: kill switch,
-  open session, active and unexpired program, unchanged scope and data-access
-  revision, and a target inside the program's active scope. If the browser
-  finishes on a URL outside that scope, the core closes both the worker context
-  and the durable session.
+- Page interactions are limited to click, fill, and submit on an already
+  navigated, in-scope page. The fill value is sent to the browser only and never
+  appears in a response, observation, or log. An interaction may not start from
+  `about:blank` or from a page outside the egress scope, and any navigation it
+  triggers is checked by the same route guard as a top-level navigation.
+- The core revalidates the whole chain before every navigation and interaction:
+  kill switch, open session, active and unexpired program, unchanged scope and
+  data-access revision, and (for navigation) a target inside the program's active
+  scope. If the browser finishes on a URL outside that scope, the core closes both
+  the worker context and the durable session.
 - The OS sandbox stays enabled: `--no-sandbox` is never passed. Launch flags only
   disable extensions, sync, default apps and component updates.
 - Playwright objects are thread-affine, so all browser calls run on one dedicated
@@ -194,7 +245,9 @@ python3 scripts/smoke_playwright.py     # or: make browser-smoke
 The smoke script starts the worker on a free loopback port, verifies that
 Chromium is available, opens a session, rejects the duplicate pair, reads the
 session, navigates to a local page that references an out-of-scope script,
-verifies that the script request was blocked, closes the session, requires a
-clean worker exit, and checks that the navigation query string never reached the
-worker log.
+verifies that the script request was blocked, fills a field, submits the form,
+clicks an in-scope link, verifies that neither the fill value nor the navigation
+query string appears in the responses or the worker log, closes the session,
+requires a clean worker exit, and checks that the navigation query string never
+reached the worker log.
 It is intentionally not part of `make check`.

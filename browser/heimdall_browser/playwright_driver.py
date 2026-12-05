@@ -22,10 +22,13 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Protocol, Set
 
-from .driver import DriverUnavailable, NavigationBlocked
+from .driver import ActionFailed, DriverUnavailable, NavigationBlocked
 from .egress import EgressPolicy
-from .network import NetworkObserver
+from .network import NetworkObserver, sanitize_url
 from .protocol import (
+    MAX_OBSERVATIONS,
+    Action,
+    ActionOutcome,
     Navigation,
     Session,
     ValidationError,
@@ -38,6 +41,8 @@ DEFAULT_MAX_CONTEXTS = 8
 START_TIMEOUT_SECONDS = 30.0
 OPERATION_TIMEOUT_SECONDS = 15.0
 NAVIGATION_TIMEOUT_MS = 15_000
+ACTION_TIMEOUT_MS = 5_000
+ACTION_NAVIGATION_TIMEOUT_MS = 2_000
 STOP_TIMEOUT_SECONDS = 10.0
 
 # Fixed per-context policy. These options are never read from a request.
@@ -96,6 +101,35 @@ def _egress_handler(policy: EgressPolicy, observer: NetworkObserver) -> Callable
     return handle
 
 
+def _submit(page: Any, selector: str) -> bool:
+    """Submit one form and report whether it navigated.
+
+    ``requestSubmit`` runs the page's own validation and submit handlers, which
+    is closer to a user action than ``form.submit()``. A client-side submission
+    may not navigate at all, so the navigation wait is bounded and its timeout is
+    treated as a successful action with ``navigated=False``. The timeout type is
+    matched by name because importing Playwright here would break the
+    standard-library-only worker and test suite.
+    """
+
+    form = page.locator(selector).first
+    tag = form.evaluate("element => element.tagName", timeout=ACTION_TIMEOUT_MS)
+    if not isinstance(tag, str) or tag.upper() != "FORM":
+        raise ActionFailed("the submit selector did not resolve to a form")
+    try:
+        with page.expect_navigation(
+            wait_until="domcontentloaded", timeout=ACTION_NAVIGATION_TIMEOUT_MS
+        ):
+            form.evaluate(
+                "form => form.requestSubmit()", timeout=ACTION_TIMEOUT_MS
+            )
+    except Exception as exc:
+        if type(exc).__name__ != "TimeoutError":
+            raise
+        return False
+    return True
+
+
 class BrowserRuntime(Protocol):
     """The small surface the driver needs from a real browser runtime."""
 
@@ -106,6 +140,9 @@ class BrowserRuntime(Protocol):
         ...
 
     def navigate(self, session_id: str, url: str) -> Navigation:
+        ...
+
+    def act(self, session_id: str, action: Action) -> ActionOutcome:
         ...
 
     def close_context(self, session_id: str) -> None:
@@ -214,6 +251,59 @@ class ChromiumRuntime:
         return Navigation(
             url=final_url,
             status=status,
+            requests=requests,
+            truncated=truncated,
+        )
+
+    def act(self, session_id: str, action: Action) -> ActionOutcome:
+        page = self._pages.get(session_id)
+        if page is None:
+            raise DriverUnavailable("no browser page exists for this session")
+        observer = self._observers.get(session_id)
+        policy = self._policies.get(session_id)
+        if str(page.url) == "about:blank":
+            raise ActionFailed(
+                "the session has not navigated to an authorized page yet"
+            )
+        if policy is not None and not policy.allows(str(page.url)):
+            raise NavigationBlocked(
+                "the current page is outside the authorized egress scope"
+            )
+        if observer is not None:
+            observer.reset()
+        navigated = False
+        try:
+            before = str(page.url)
+            if action.kind == "click":
+                page.click(action.selector, timeout=ACTION_TIMEOUT_MS)
+                navigated = str(page.url) != before
+            elif action.kind == "fill":
+                page.fill(action.selector, action.value, timeout=ACTION_TIMEOUT_MS)
+                navigated = str(page.url) != before
+            else:
+                navigated = _submit(page, action.selector)
+        except NavigationBlocked:
+            raise
+        except Exception as exc:
+            if observer is not None and observer.blocked_top_level():
+                raise NavigationBlocked(
+                    "the action was blocked by the egress policy"
+                ) from exc
+            raise ActionFailed("the browser could not complete the action") from exc
+        if observer is not None and observer.blocked_top_level():
+            raise NavigationBlocked("the action was blocked by the egress policy")
+        final_url = str(page.url)
+        if policy is not None and not policy.allows(final_url):
+            raise NavigationBlocked(
+                "the action finished outside the authorized egress scope"
+            )
+        reported_url = sanitize_url(final_url)
+        if reported_url is None:
+            raise ActionFailed("the action finished on an unsupported URL")
+        requests, truncated = observer.snapshot() if observer is not None else ((), False)
+        return ActionOutcome(
+            url=reported_url,
+            navigated=navigated,
             requests=requests,
             truncated=truncated,
         )
@@ -406,6 +496,31 @@ class PlaywrightDriver:
         if not 0 <= navigation.status <= 599:
             raise DriverUnavailable("the browser returned an invalid status code")
         return navigation
+
+    def act(self, session_id: str, action: Action) -> ActionOutcome:
+        with self._lock:
+            if self._closed:
+                raise DriverUnavailable("the browser driver is shut down")
+            if session_id not in self._contexts:
+                raise DriverUnavailable("the session has no browser context")
+            runtime = self._runtime
+            if runtime is None:
+                raise DriverUnavailable("the browser runtime is not started")
+        outcome = self._executor.call(
+            runtime.act,
+            session_id,
+            action,
+            timeout=self._operation_timeout + 5.0,
+        )
+        try:
+            validate_navigation_url(outcome.url)
+        except ValidationError as exc:
+            raise DriverUnavailable(
+                "the browser finished on an unsupported URL scheme"
+            ) from exc
+        if len(outcome.requests) > MAX_OBSERVATIONS:
+            raise DriverUnavailable("the browser returned too many observations")
+        return outcome
 
     def close(self, session_id: str) -> None:
         with self._lock:

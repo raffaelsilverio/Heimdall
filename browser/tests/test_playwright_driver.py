@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 import threading
 import unittest
@@ -7,11 +8,14 @@ import uuid
 from datetime import datetime, timezone
 
 from heimdall_browser.driver import (
+    ActionFailed,
     DriverUnavailable,
     NavigationBlocked,
     UnavailableDriver,
 )
 from heimdall_browser.playwright_driver import (
+    ACTION_NAVIGATION_TIMEOUT_MS,
+    ACTION_TIMEOUT_MS,
     CONTEXT_OPTIONS,
     LAUNCH_ARGS,
     NAVIGATION_TIMEOUT_MS,
@@ -20,14 +24,20 @@ from heimdall_browser.playwright_driver import (
     build_driver,
 )
 from heimdall_browser.protocol import (
+    MAX_OBSERVATIONS,
+    Action,
+    ActionOutcome,
     EgressEntry,
     Navigation,
+    ObservedRequest,
     RequestHeader,
     RequestProfile,
     Session,
     SessionRequest,
 )
 from heimdall_browser.sessions import SessionManager
+
+FakeTimeoutError = type("TimeoutError", (Exception,), {})
 
 SCOPE_HASH = "d" * 64
 NOW = datetime(2026, 11, 24, 12, 0, 0, tzinfo=timezone.utc)
@@ -56,6 +66,9 @@ class FakeRuntime:
         self.navigations: list[tuple[str, str]] = []
         self.navigation_result: Navigation | None = None
         self.navigate_error: BaseException | None = None
+        self.actions: list[tuple[str, Action]] = []
+        self.action_result: ActionOutcome | None = None
+        self.act_error: BaseException | None = None
 
     def _record(self) -> None:
         self.thread_ids.add(threading.get_ident())
@@ -90,6 +103,15 @@ class FakeRuntime:
         if self.navigation_result is not None:
             return self.navigation_result
         return Navigation(url=url, status=200)
+
+    def act(self, session_id: str, action: Action) -> ActionOutcome:
+        self._record()
+        if self.act_error is not None:
+            raise self.act_error
+        self.actions.append((session_id, action))
+        if self.action_result is not None:
+            return self.action_result
+        return ActionOutcome(url="https://app.example.test/", navigated=False)
 
     def stop(self) -> None:
         self._record()
@@ -143,6 +165,16 @@ class FakePage:
         self.pending_responses: list[tuple[str, str, int]] = []
         self.pending_failures: list[tuple[str, str]] = []
         self.redirect_to: str | None = None
+        self.click_calls: list[tuple[str, int]] = []
+        self.fill_calls: list[tuple[str, str, int]] = []
+        self.locators: list[str] = []
+        self.navigation_waits: list[tuple[str, int]] = []
+        self.click_error: BaseException | None = None
+        self.fill_error: BaseException | None = None
+        self.click_navigates_to: str | None = None
+        self.submit_navigates_to: str | None = None
+        self.submit_times_out = False
+        self.tag_name = "FORM"
 
     def on(self, event: str, handler: object) -> None:
         self.listeners.setdefault(event, []).append(handler)
@@ -176,6 +208,65 @@ class FakePage:
                 FakeRequest(method, failed_url),
             )
         return FakeResponse(self.status)
+
+    def click(self, selector: str, timeout: int) -> None:
+        self.click_calls.append((selector, timeout))
+        if self.click_error is not None:
+            raise self.click_error
+        if self.click_navigates_to is not None:
+            if not self._guarded(
+                FakeRequest("GET", self.click_navigates_to, navigation=True)
+            ):
+                raise RuntimeError("net::ERR_BLOCKED_BY_CLIENT")
+            self.url = self.click_navigates_to
+
+    def fill(self, selector: str, value: str, timeout: int) -> None:
+        self.fill_calls.append((selector, value, timeout))
+        if self.fill_error is not None:
+            raise self.fill_error
+
+    def locator(self, selector: str) -> "FakeLocator":
+        self.locators.append(selector)
+        return FakeLocator(self)
+
+    def expect_navigation(self, wait_until: str, timeout: int) -> "FakeNavigation":
+        self.navigation_waits.append((wait_until, timeout))
+        return FakeNavigation(self)
+
+
+class FakeLocator:
+    def __init__(self, page: FakePage) -> None:
+        self.page = page
+
+    @property
+    def first(self) -> "FakeLocator":
+        return self
+
+    def evaluate(self, script: str, *, timeout: int | None = None) -> object:
+        if "tagName" in script:
+            return self.page.tag_name
+        return None
+
+
+class FakeNavigation:
+    def __init__(self, page: FakePage) -> None:
+        self.page = page
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> bool:
+        if exc is not None:
+            return False
+        if self.page.submit_navigates_to is not None:
+            target = self.page.submit_navigates_to
+            if not self.page._guarded(FakeRequest("GET", target, navigation=True)):
+                raise RuntimeError("net::ERR_BLOCKED_BY_CLIENT")
+            self.page.url = target
+            return False
+        if self.page.submit_times_out:
+            raise FakeTimeoutError("no navigation")
+        return False
 
 
 class FakeContext:
@@ -336,6 +427,42 @@ class PlaywrightDriverTests(unittest.TestCase):
         driver.shutdown()
         with self.assertRaises(DriverUnavailable):
             driver.navigate(current.session_id, "https://app.example.test/")
+
+    def test_actions_require_a_tracked_context_and_a_valid_outcome(self) -> None:
+        runtime = FakeRuntime()
+        driver = self.driver(runtime)
+        current = session()
+        driver.open(current)
+        action = Action(kind="click", selector="#login")
+        outcome = driver.act(current.session_id, action)
+        self.assertEqual(
+            outcome, ActionOutcome(url="https://app.example.test/", navigated=False)
+        )
+        self.assertEqual(runtime.actions, [(current.session_id, action)])
+
+        runtime.action_result = ActionOutcome(url="about:blank", navigated=False)
+        with self.assertRaises(DriverUnavailable):
+            driver.act(current.session_id, action)
+
+        runtime.action_result = ActionOutcome(
+            url="https://app.example.test/",
+            navigated=False,
+            requests=(ObservedRequest(
+                method="GET", url="https://app.example.test/", status=200,
+                redirect=False,
+            ),) * (MAX_OBSERVATIONS + 1),
+        )
+        with self.assertRaises(DriverUnavailable):
+            driver.act(current.session_id, action)
+
+        with self.assertRaises(DriverUnavailable):
+            driver.act("unknown", action)
+        driver.close(current.session_id)
+        with self.assertRaises(DriverUnavailable):
+            driver.act(current.session_id, action)
+        driver.shutdown()
+        with self.assertRaises(DriverUnavailable):
+            driver.act(current.session_id, action)
 
     def test_duplicate_and_oversubscribed_contexts_are_refused(self) -> None:
         runtime = FakeRuntime()
@@ -560,6 +687,121 @@ class ChromiumRuntimeTests(unittest.TestCase):
         with self.assertRaises(NavigationBlocked):
             runtime.navigate(current.session_id, "https://app.example.test/")
         runtime.stop()
+
+    def runtime_with_session(
+        self, egress: tuple[EgressEntry, ...] = DEFAULT_EGRESS
+    ) -> tuple[ChromiumRuntime, FakePage, Session]:
+        runtime = ChromiumRuntime()
+        browser = FakeBrowser()
+        runtime._browser = browser  # type: ignore[assignment]
+        current = Session(
+            session_id=str(uuid.uuid4()),
+            request=request(egress=egress),
+            created_at=NOW,
+        )
+        runtime.new_context(current)
+        page = browser.contexts[0].pages[0]
+        page.url = "https://app.example.test/"
+        return runtime, page, current
+
+    def test_click_reports_navigation_and_a_secret_free_outcome(self) -> None:
+        runtime, page, current = self.runtime_with_session()
+        page.click_navigates_to = "https://app.example.test/dashboard?token=abc"
+        outcome = runtime.act(
+            current.session_id, Action(kind="click", selector="#login")
+        )
+        self.assertEqual(page.click_calls, [("#login", ACTION_TIMEOUT_MS)])
+        self.assertEqual(outcome.url, "https://app.example.test/dashboard")
+        self.assertTrue(outcome.navigated)
+        serialized = json.dumps(outcome.to_dict()).lower()
+        for forbidden in ("#login", "cookie", "authorization", "set-cookie", "token=abc"):
+            self.assertNotIn(forbidden, serialized)
+        runtime.stop()
+
+    def test_fill_never_returns_the_value_or_selector(self) -> None:
+        runtime, page, current = self.runtime_with_session()
+        outcome = runtime.act(
+            current.session_id,
+            Action(kind="fill", selector="#password", value="s3cret-marker"),
+        )
+        self.assertEqual(
+            page.fill_calls, [("#password", "s3cret-marker", ACTION_TIMEOUT_MS)]
+        )
+        self.assertFalse(outcome.navigated)
+        serialized = json.dumps(outcome.to_dict())
+        self.assertNotIn("s3cret-marker", serialized)
+        self.assertNotIn("#password", serialized)
+        runtime.stop()
+
+    def test_submit_navigates_through_the_form(self) -> None:
+        runtime, page, current = self.runtime_with_session()
+        page.submit_navigates_to = "https://app.example.test/done"
+        outcome = runtime.act(
+            current.session_id, Action(kind="submit", selector="form#login")
+        )
+        self.assertEqual(page.locators, ["form#login"])
+        self.assertEqual(
+            page.navigation_waits,
+            [("domcontentloaded", ACTION_NAVIGATION_TIMEOUT_MS)],
+        )
+        self.assertTrue(outcome.navigated)
+        self.assertEqual(outcome.url, "https://app.example.test/done")
+        runtime.stop()
+
+    def test_submit_without_navigation_still_succeeds(self) -> None:
+        runtime, page, current = self.runtime_with_session()
+        page.submit_times_out = True
+        outcome = runtime.act(
+            current.session_id, Action(kind="submit", selector="form#login")
+        )
+        self.assertFalse(outcome.navigated)
+        runtime.stop()
+
+    def test_submit_requires_a_form_element(self) -> None:
+        runtime, page, current = self.runtime_with_session()
+        page.tag_name = "DIV"
+        with self.assertRaises(ActionFailed):
+            runtime.act(
+                current.session_id, Action(kind="submit", selector="div#not-a-form")
+            )
+        runtime.stop()
+
+    def test_actions_require_an_in_scope_page(self) -> None:
+        runtime, page, current = self.runtime_with_session()
+        page.url = "https://evil.example.test/"
+        with self.assertRaises(NavigationBlocked):
+            runtime.act(current.session_id, Action(kind="click", selector="#login"))
+        self.assertEqual(page.click_calls, [])
+        runtime.stop()
+
+    def test_actions_before_navigation_fail_without_escaping(self) -> None:
+        runtime, page, current = self.runtime_with_session()
+        page.url = "about:blank"
+        with self.assertRaises(ActionFailed):
+            runtime.act(current.session_id, Action(kind="click", selector="#login"))
+        self.assertEqual(page.click_calls, [])
+        runtime.stop()
+
+    def test_action_navigation_outside_scope_is_blocked(self) -> None:
+        runtime, page, current = self.runtime_with_session()
+        page.click_navigates_to = "https://evil.example.test/login"
+        with self.assertRaises(NavigationBlocked):
+            runtime.act(current.session_id, Action(kind="click", selector="#login"))
+        runtime.stop()
+
+    def test_action_errors_are_generic(self) -> None:
+        runtime, page, current = self.runtime_with_session()
+        page.click_error = RuntimeError("selector #secret exploded")
+        with self.assertRaises(ActionFailed) as captured:
+            runtime.act(current.session_id, Action(kind="click", selector="#secret"))
+        self.assertNotIn("#secret", str(captured.exception))
+        runtime.stop()
+
+    def test_action_requires_a_started_context(self) -> None:
+        with self.assertRaises(DriverUnavailable):
+            ChromiumRuntime().act(
+                str(uuid.uuid4()), Action(kind="click", selector="#login")
+            )
 
     def test_navigation_requires_a_started_context(self) -> None:
         with self.assertRaises(DriverUnavailable):

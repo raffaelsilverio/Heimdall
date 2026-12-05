@@ -3,8 +3,9 @@
 
 This script is deliberately outside ``make check``: it needs Playwright, a
 downloaded Chromium build, and a real browser process. It starts the worker on a
-free loopback port, exercises the authenticated session lifecycle and one real
-navigation against a local page, and shuts the worker down gracefully.
+free loopback port, exercises the authenticated session lifecycle, one real
+navigation, and click/fill/submit interactions against a local page, and shuts
+the worker down gracefully.
 
 Run from ``browser/`` after installing the optional dependency:
 
@@ -37,6 +38,7 @@ STARTUP_TIMEOUT = 45.0
 REQUEST_TIMEOUT = 15.0
 SCOPE_HASH = "e" * 64
 LOG_SECRET_MARKER = "smoke-query-marker"
+SMOKE_FILL_MARKER = "smoke-fill-marker"
 SMOKE_USER_AGENT = "HeimdallSmoke/1.0 (+https://github.com/raffaelsilverio/Heimdall)"
 SMOKE_HEADER_NAME = "X-Heimdall-Smoke"
 SMOKE_HEADER_VALUE = "profile-marker"
@@ -55,6 +57,11 @@ class LocalPage(BaseHTTPRequestHandler):
         body = (
             b"<!doctype html><title>heimdall smoke</title>"
             b"<script src=\"https://blocked.example.invalid/app.js\"></script>"
+            b"<a id=\"smoke-link\" href=\"/clicked\">click</a>"
+            b"<form id=\"smoke-form\" method=\"get\" action=\"/done\">"
+            b"<input id=\"smoke-field\" name=\"field\" type=\"text\">"
+            b"<button id=\"smoke-submit\" type=\"submit\">Go</button>"
+            b"</form>"
             b"<p>ok</p>"
         )
         self.send_response(200)
@@ -248,6 +255,64 @@ def run_smoke(base: str, token: str, page_url: str, environment: dict[str, str])
                 if "authorization" in serialized_headers or "cookie" in serialized_headers:
                     return fail("the browser forwarded worker credentials", log_path)
 
+                def act(payload: dict[str, Any]) -> tuple[int, Any]:
+                    return call(
+                        base,
+                        token,
+                        "POST",
+                        f"/v1/sessions/{session_id}/act",
+                        payload,
+                    )
+
+                status, filled = act(
+                    {
+                        "action": "fill",
+                        "selector": "#smoke-field",
+                        "value": SMOKE_FILL_MARKER,
+                    }
+                )
+                if (
+                    status != 200
+                    or not isinstance(filled, dict)
+                    or filled.get("navigated") is not False
+                ):
+                    return fail(f"fill returned {status}: {filled!r}", log_path)
+                serialized_fill = json.dumps(filled)
+                if SMOKE_FILL_MARKER in serialized_fill or "#smoke-field" in serialized_fill:
+                    return fail("fill outcome leaked the selector or value", log_path)
+
+                status, submitted = act(
+                    {"action": "submit", "selector": "form#smoke-form"}
+                )
+                if (
+                    status != 200
+                    or not isinstance(submitted, dict)
+                    or submitted.get("navigated") is not True
+                ):
+                    return fail(f"submit returned {status}: {submitted!r}", log_path)
+                if submitted.get("url") != f"{page.scheme}://{page.netloc}/done":
+                    return fail(f"submit URL was not sanitized: {submitted!r}", log_path)
+                if SMOKE_FILL_MARKER in json.dumps(submitted):
+                    return fail("submit outcome leaked the fill value", log_path)
+
+                status, clicked = act({"action": "click", "selector": "#smoke-link"})
+                if (
+                    status != 200
+                    or not isinstance(clicked, dict)
+                    or clicked.get("navigated") is not True
+                ):
+                    return fail(f"click returned {status}: {clicked!r}", log_path)
+                if clicked.get("url") != f"{page.scheme}://{page.netloc}/clicked":
+                    return fail(f"unexpected click outcome: {clicked!r}", log_path)
+
+                with OBSERVED_LOCK:
+                    observed_paths = [item["path"] for item in OBSERVED_REQUESTS]
+                if not any(
+                    path.startswith("/done?field=" + SMOKE_FILL_MARKER)
+                    for path in observed_paths
+                ):
+                    return fail("the form submission did not carry the filled value", log_path)
+
                 status, _ = call(base, token, "DELETE", f"/v1/sessions/{session_id}")
                 if status != 204:
                     return fail(f"close session returned {status}", log_path)
@@ -264,9 +329,12 @@ def run_smoke(base: str, token: str, page_url: str, environment: dict[str, str])
 
         if process.returncode != 0:
             return fail(f"worker exited with {process.returncode}", log_path)
-        if LOG_SECRET_MARKER in log_path.read_text(errors="replace"):
+        worker_log = log_path.read_text(errors="replace")
+        if LOG_SECRET_MARKER in worker_log:
             return fail("worker log leaked the navigation query string", log_path)
-    print("smoke ok: playwright chromium session lifecycle and navigation passed")
+        if SMOKE_FILL_MARKER in worker_log:
+            return fail("worker log leaked the fill value", log_path)
+    print("smoke ok: playwright chromium session lifecycle, navigation and interactions passed")
     return 0
 
 
