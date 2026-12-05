@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/raffaelsilverio/Heimdall/internal/browser"
-	"github.com/raffaelsilverio/Heimdall/internal/store"
 )
 
 func TestBrowserSessionInspectReturnsASecretFreeSnapshot(t *testing.T) {
@@ -17,17 +16,9 @@ func TestBrowserSessionInspectReturnsASecretFreeSnapshot(t *testing.T) {
 	t.Setenv("HEIMDALL_BROWSER_TOKEN", token)
 	stub := newBrowserWorkerStub(t, token)
 
-	output, err := executeCommandInput(t, home, "", "browser", "session", "open",
-		"--program", programID, "--account", accountID, "--url", stub.server.URL, "--json")
-	if err != nil {
-		t.Fatalf("open failed: %v\n%s", err, output)
-	}
-	var opened browserSessionView
-	if err := json.Unmarshal([]byte(output), &opened); err != nil {
-		t.Fatalf("decode open output: %v\n%s", err, output)
-	}
+	opened := openBrowserSession(t, home, stub, programID, accountID)
 
-	output, err = executeCommandInput(t, home, "", "browser", "session", "inspect",
+	output, err := executeCommandInput(t, home, "", "browser", "session", "inspect",
 		opened.SessionID, "--url", stub.server.URL, "--json")
 	if err != nil {
 		t.Fatalf("inspect failed: %v\n%s", err, output)
@@ -66,81 +57,25 @@ func TestBrowserSessionInspectReturnsASecretFreeSnapshot(t *testing.T) {
 }
 
 func TestBrowserSessionInspectClosesOnAnEscapedSnapshot(t *testing.T) {
-	home := t.TempDir()
-	programID, accountID := createBrowserTestProgram(t, home)
-	token := strings.Repeat("f", 40)
-	t.Setenv("HEIMDALL_BROWSER_TOKEN", token)
-	stub := newBrowserWorkerStub(t, token)
-
-	output, err := executeCommandInput(t, home, "", "browser", "session", "open",
-		"--program", programID, "--account", accountID, "--url", stub.server.URL, "--json")
-	if err != nil {
-		t.Fatalf("open failed: %v\n%s", err, output)
-	}
-	var opened browserSessionView
-	if err := json.Unmarshal([]byte(output), &opened); err != nil {
-		t.Fatalf("decode open output: %v\n%s", err, output)
-	}
-
-	escaped := browserInspectionSnapshot()
-	escaped.URL = "https://evil.example.test/"
-	stub.setInspection(escaped, 0)
-	if _, err := executeCommandInput(t, home, "", "browser", "session", "inspect",
-		opened.SessionID, "--url", stub.server.URL); err == nil ||
-		!strings.Contains(err.Error(), "left the authorized scope") ||
-		!strings.Contains(err.Error(), "was closed") {
-		t.Fatalf("escaped inspection error = %v", err)
-	}
-	if _, closes := stub.counts(); closes != 1 {
-		t.Fatalf("escaped inspection worker closes = %d, want 1", closes)
-	}
-	output, err = executeCommandInput(t, home, "", "browser", "session", "list", "--json")
-	if err != nil {
-		t.Fatalf("list failed: %v\n%s", err, output)
-	}
-	var listed []browserSessionView
-	if err := json.Unmarshal([]byte(output), &listed); err != nil || len(listed) != 1 ||
-		listed[0].Status != store.BrowserSessionClosed {
-		t.Fatalf("sessions after escaped inspection = %+v, err = %v", listed, err)
-	}
+	escapedInspectionScenario(t, "inspect", func(stub *browserWorkerStub) {
+		escaped := browserInspectionSnapshot()
+		escaped.URL = "https://evil.example.test/"
+		stub.setInspection(escaped, 0)
+	})
 }
 
 func TestBrowserSessionInspectMapsWorkerFailureAndUnknownSession(t *testing.T) {
-	home := t.TempDir()
-	programID, accountID := createBrowserTestProgram(t, home)
-	token := strings.Repeat("a", 40)
-	t.Setenv("HEIMDALL_BROWSER_TOKEN", token)
-	stub := newBrowserWorkerStub(t, token)
-
-	output, err := executeCommandInput(t, home, "", "browser", "session", "open",
-		"--program", programID, "--account", accountID, "--url", stub.server.URL, "--json")
-	if err != nil {
-		t.Fatalf("open failed: %v\n%s", err, output)
-	}
-	var opened browserSessionView
-	if err := json.Unmarshal([]byte(output), &opened); err != nil {
-		t.Fatalf("decode open output: %v\n%s", err, output)
-	}
-
-	stub.setInspection(browserInspectionSnapshot(), http.StatusUnprocessableEntity)
-	if _, err := executeCommandInput(t, home, "", "browser", "session", "inspect",
-		opened.SessionID, "--url", stub.server.URL); err == nil ||
-		!strings.Contains(err.Error(), "could not inspect the page") {
-		t.Fatalf("inspection failure error = %v", err)
-	}
-	if _, closes := stub.counts(); closes != 0 {
-		t.Fatalf("inspection failure closed the session: %d", closes)
-	}
-
-	if _, err := executeCommandInput(t, home, "", "browser", "session", "inspect",
-		"22222222-2222-4222-8222-222222222222", "--url", stub.server.URL); err == nil ||
-		!strings.Contains(err.Error(), "not found") {
-		t.Fatalf("unknown session error = %v", err)
-	}
-	if inspections, _ := stub.inspectionState(); inspections != 1 {
-		t.Fatalf("unknown session reached the worker: %d", inspections)
-	}
+	inspectionFailureScenario(t, "inspect",
+		func(stub *browserWorkerStub) {
+			stub.setInspection(browserInspectionSnapshot(), 422)
+		},
+		func(stub *browserWorkerStub) int {
+			count, _ := stub.inspectionState()
+			return count
+		},
+	)
 }
+
 func (stub *browserWorkerStub) inspectionState() (int, browser.DOMSnapshot) {
 	stub.mutex.Lock()
 	defer stub.mutex.Unlock()
@@ -173,4 +108,27 @@ func browserInspectionSnapshot() browser.DOMSnapshot {
 			Tag: "a", URL: "https://cli.example.test/help",
 		}},
 	}
+}
+
+func handleBrowserInspection(stub *browserWorkerStub, response http.ResponseWriter) {
+	stub.mutex.Lock()
+	stub.inspections++
+	snapshot := stub.inspection
+	if snapshot.URL == "" {
+		snapshot = browserInspectionSnapshot()
+	}
+	stub.lastInspection = snapshot
+	status := stub.inspectionStatus
+	stub.mutex.Unlock()
+	writeBrowserStubSnapshot(response, snapshot, status)
+}
+
+func writeBrowserStubSnapshot(response http.ResponseWriter, value any, status int) {
+	if status != 0 {
+		response.WriteHeader(status)
+		_, _ = response.Write([]byte(`{"error":{"code":"inspection_failed","message":"failed"}}`))
+		return
+	}
+	response.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(response).Encode(value)
 }

@@ -36,6 +36,15 @@ const (
 	MaxDOMTypeBytes           = 32
 	MaxDOMAutocompleteBytes   = 64
 	MaxDOMElements            = 1_000_000_000
+	MaxJSIssues               = 32
+	MaxJSScripts              = 32
+	MaxJSStorageKeys          = 64
+	MaxJSKeyBytes             = 128
+	MaxJSScriptTypeBytes      = 32
+	MaxJSIssueNameBytes       = 64
+	MaxJSHashBytes            = 64
+	MaxJSElements             = 1_000_000_000
+	MaxJSScanElements         = 5000
 	LoopbackIPv4Address       = "127.0.0.1"
 	LoopbackIPv6Address       = "::1"
 )

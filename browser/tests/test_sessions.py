@@ -16,6 +16,8 @@ from heimdall_browser.protocol import (
     DOMCounts,
     DOMSnapshot,
     EgressEntry,
+    JavaScriptSnapshot,
+    JSStorage,
     Navigation,
     RequestProfile,
     Session,
@@ -58,6 +60,9 @@ class FakeDriver:
         self.fail_inspect = False
         self.blocked_inspect = False
         self.inspections: list[str] = []
+        self.fail_inspect_javascript = False
+        self.blocked_inspect_javascript = False
+        self.javascript_inspections: list[str] = []
 
     def available(self) -> bool:
         return self.is_available
@@ -95,6 +100,22 @@ class FakeDriver:
             counts=DOMCounts(0, 0, 0, 0, 0, 0, 0, 0),
             forms=(),
             controls=(),
+            truncated=False,
+        )
+
+    def inspect_javascript(self, session_id: str) -> JavaScriptSnapshot:
+        if self.blocked_inspect_javascript:
+            raise NavigationBlocked("blocked")
+        if self.fail_inspect_javascript:
+            raise InspectionFailed("inspection failed")
+        self.javascript_inspections.append(session_id)
+        return JavaScriptSnapshot(
+            url="https://app.example.test/",
+            issues=(),
+            issue_count=0,
+            storage=JSStorage((), (), False),
+            scripts=(),
+            inline_handler_elements=0,
             truncated=False,
         )
 
@@ -274,6 +295,31 @@ class SessionManagerTests(unittest.TestCase):
         manager.close_all()
         with self.assertRaises(DriverUnavailableError):
             manager.inspect(session.session_id)
+
+    def test_javascript_inspection_maps_driver_errors(self) -> None:
+        manager, driver = self.manager()
+        session = manager.open(request())
+        snapshot = manager.inspect_javascript(session.session_id)
+        self.assertEqual(snapshot.url, "https://app.example.test/")
+        self.assertEqual(driver.javascript_inspections, [session.session_id])
+
+        driver.fail_inspect_javascript = True
+        with self.assertRaises(InspectionFailedError) as failed:
+            manager.inspect_javascript(session.session_id)
+        self.assertEqual(failed.exception.code, "inspection_failed")
+        self.assertEqual(failed.exception.status, 422)
+
+        driver.blocked_inspect_javascript = True
+        with self.assertRaises(NavigationBlockedError):
+            manager.inspect_javascript(session.session_id)
+
+        manager.close(session.session_id)
+        with self.assertRaises(SessionNotFound):
+            manager.inspect_javascript(session.session_id)
+
+        manager.close_all()
+        with self.assertRaises(DriverUnavailableError):
+            manager.inspect_javascript(session.session_id)
 
     def test_close_all_releases_sessions(self) -> None:
         manager, driver = self.manager()

@@ -25,6 +25,7 @@ from .protocol import (
     Action,
     ActionOutcome,
     DOMSnapshot,
+    JavaScriptSnapshot,
     Navigation,
     Session,
     SessionRequest,
@@ -226,6 +227,27 @@ class SessionManager:
             raise
         except Exception as exc:  # pragma: no cover - re-raised with a safe code
             raise DriverFailure("the browser driver could not inspect the page") from exc
+
+    def inspect_javascript(self, session_id: str) -> JavaScriptSnapshot:
+        with self._lock:
+            if self._closed:
+                raise DriverUnavailableError("the browser worker is shutting down")
+            if session_id not in self._sessions:
+                raise SessionNotFound("session not found")
+        try:
+            return self._driver.inspect_javascript(session_id)
+        except NavigationBlocked as exc:
+            raise NavigationBlockedError(str(exc)) from exc
+        except InspectionFailed as exc:
+            raise InspectionFailedError(str(exc)) from exc
+        except DriverUnavailable as exc:
+            raise DriverUnavailableError(str(exc)) from exc
+        except SessionError:
+            raise
+        except Exception as exc:  # pragma: no cover - re-raised with a safe code
+            raise DriverFailure(
+                "the browser driver could not inspect JavaScript state"
+            ) from exc
 
     def close(self, session_id: str) -> None:
         with self._lock:

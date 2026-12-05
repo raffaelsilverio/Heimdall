@@ -9,7 +9,14 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from .protocol import Action, ActionOutcome, DOMSnapshot, Navigation, Session
+from .protocol import (
+    Action,
+    ActionOutcome,
+    DOMSnapshot,
+    JavaScriptSnapshot,
+    Navigation,
+    Session,
+)
 
 
 class DriverUnavailable(Exception):
@@ -47,6 +54,9 @@ class Driver(Protocol):
     def inspect(self, session_id: str) -> DOMSnapshot:
         ...
 
+    def inspect_javascript(self, session_id: str) -> JavaScriptSnapshot:
+        ...
+
     def close(self, session_id: str) -> None:
         ...
 
@@ -73,6 +83,9 @@ class UnavailableDriver:
         raise DriverUnavailable("the Playwright driver is not enabled")
 
     def inspect(self, session_id: str) -> DOMSnapshot:
+        raise DriverUnavailable("the Playwright driver is not enabled")
+
+    def inspect_javascript(self, session_id: str) -> JavaScriptSnapshot:
         raise DriverUnavailable("the Playwright driver is not enabled")
 
     def close(self, session_id: str) -> None:

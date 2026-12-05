@@ -36,6 +36,14 @@ func (s *Store) AuthorizeBrowserInspection(ctx context.Context, sessionID string
 	return s.authorizeBrowserInteraction(ctx, sessionID, now, "browser inspection is blocked")
 }
 
+// AuthorizeJavaScriptInspection revalidates the same chain for a JavaScript and
+// storage snapshot. Error messages and storage values stay in the browser, but
+// the snapshot still exposes page structure, so it is denied while the kill
+// switch is engaged.
+func (s *Store) AuthorizeJavaScriptInspection(ctx context.Context, sessionID string, now time.Time) (BrowserAction, error) {
+	return s.authorizeBrowserInteraction(ctx, sessionID, now, "browser JavaScript inspection is blocked")
+}
+
 func (s *Store) authorizeBrowserInteraction(ctx context.Context, sessionID string, now time.Time, blocked string) (BrowserAction, error) {
 	if err := validateBrowserSessionID(sessionID); err != nil {
 		return BrowserAction{}, err

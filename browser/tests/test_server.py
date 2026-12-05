@@ -12,6 +12,10 @@ from heimdall_browser.protocol import (
     DOMCounts,
     DOMControl,
     DOMSnapshot,
+    JavaScriptSnapshot,
+    JSIssue,
+    JSScript,
+    JSStorage,
     Navigation,
 )
 from heimdall_browser.server import WorkerHTTPServer
@@ -38,6 +42,7 @@ class FakeDriver:
         self.navigations: list[tuple[str, str]] = []
         self.actions: list[tuple[str, Action]] = []
         self.inspections: list[str] = []
+        self.javascript_inspections: list[str] = []
 
     def available(self) -> bool:
         return True
@@ -70,6 +75,34 @@ class FakeDriver:
                     url="https://app.example.test/help",
                 ),
             ),
+            truncated=False,
+        )
+
+    def inspect_javascript(self, session_id: str) -> JavaScriptSnapshot:
+        self.javascript_inspections.append(session_id)
+        return JavaScriptSnapshot(
+            url="https://app.example.test/dashboard",
+            issues=(
+                JSIssue(
+                    kind="pageerror",
+                    name="TypeError",
+                    source="https://app.example.test/app.js",
+                    line=9,
+                    column=3,
+                    message_sha256="a" * 64,
+                    stack_sha256="b" * 64,
+                ),
+            ),
+            issue_count=1,
+            storage=JSStorage(
+                local_keys=("theme",), session_keys=("csrf",), truncated=False
+            ),
+            scripts=(
+                JSScript(
+                    src="https://app.example.test/app.js", type="module", inline=False
+                ),
+            ),
+            inline_handler_elements=2,
             truncated=False,
         )
 
@@ -278,6 +311,33 @@ class WorkerServerTests(unittest.TestCase):
 
         status, _, payload = self.call("GET", path, token=None)
         self.assertEqual(status, 401, payload)
+
+    def test_javascript_snapshot_is_secret_free_and_read_only(self) -> None:
+        session = self.open_session()
+        path = f"/v1/sessions/{session['session_id']}/js"
+        status, headers, payload = self.call("GET", path)
+        self.assertEqual(status, 200, payload)
+        snapshot = json.loads(payload)
+        self.assertEqual(snapshot["url"], "https://app.example.test/dashboard")
+        self.assertEqual(snapshot["issue_count"], 1)
+        self.assertEqual(snapshot["issues"][0]["kind"], "pageerror")
+        self.assertEqual(snapshot["storage"]["local_keys"], ["theme"])
+        self.assertEqual(snapshot["storage"]["session_keys"], ["csrf"])
+        self.assertEqual(snapshot["scripts"][0]["src"], "https://app.example.test/app.js")
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        lowered = payload.decode().lower()
+        for forbidden in ("value", "cookie", "authorization", "credential", "local_values"):
+            self.assertNotIn(forbidden, lowered)
+        self.assertEqual(self.driver.javascript_inspections, [session["session_id"]])
+
+        status, _, payload = self.call("DELETE", path)
+        self.assertEqual(status, 405, payload)
+        status, _, payload = self.call("GET", f"/v1/sessions/{session['session_id']}")
+        self.assertEqual(status, 200, payload)
+
+        status, _, payload = self.call("GET", "/v1/sessions/unknown/js")
+        self.assertEqual(status, 404, payload)
+        self.assertEqual(json.loads(payload)["error"]["code"], "session_not_found")
 
     def test_duplicate_session_is_rejected(self) -> None:
         self.open_session()

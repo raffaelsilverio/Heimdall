@@ -115,6 +115,10 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 snapshot = self.worker.manager.inspect(session_id)
                 self._respond(HTTPStatus.OK, snapshot.to_dict(), route)
                 return
+            if method == "GET" and route == "session" and action == "js":
+                snapshot = self.worker.manager.inspect_javascript(session_id)
+                self._respond(HTTPStatus.OK, snapshot.to_dict(), route)
+                return
             if method == "POST" and route == "session" and action == "navigate":
                 payload = decode_json(self._read_body())
                 target = parse_navigation_request(payload)
@@ -190,7 +194,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             segments = parts.path[len(prefix) :].split("/")
             if len(segments) == 1 and segments[0]:
                 return "session", segments[0], ""
-            if len(segments) == 2 and segments[0] and segments[1] in ("navigate", "act", "dom"):
+            if len(segments) == 2 and segments[0] and segments[1] in ("navigate", "act", "dom", "js"):
                 return "session", segments[0], segments[1]
         raise _NotFound
 

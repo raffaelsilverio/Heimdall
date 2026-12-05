@@ -33,6 +33,16 @@ MAX_DOM_NAME_BYTES = 128
 MAX_DOM_TYPE_BYTES = 32
 MAX_DOM_AUTOCOMPLETE_BYTES = 64
 MAX_DOM_ELEMENTS = 1_000_000_000
+MAX_JS_ISSUES = 32
+MAX_JS_SCRIPTS = 32
+MAX_JS_ELEMENTS = 1_000_000_000
+MAX_JS_STORAGE_KEYS = 64
+MAX_JS_KEY_BYTES = 128
+MAX_JS_SCRIPT_TYPE_BYTES = 32
+MAX_JS_ISSUE_NAME_BYTES = 64
+MAX_JS_MESSAGE_BYTES = 4096
+MAX_JS_STACK_BYTES = 8192
+MAX_JS_SCAN_ELEMENTS = 5000
 
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SCOPE_HASH_PATTERN = re.compile(r"^[0-9a-f]{64}$")
@@ -338,6 +348,85 @@ class DOMSnapshot:
             "counts": self.counts.to_dict(),
             "forms": [form.to_dict() for form in self.forms],
             "controls": [control.to_dict() for control in self.controls],
+            "truncated": self.truncated,
+        }
+
+
+@dataclass(frozen=True)
+class JSIssue:
+    """Secret-free metadata for one captured JavaScript error.
+
+    The page-controlled message and stack are hashed immediately and never
+    stored or returned. Only the digest, error class name, and sanitized
+    location cross the wire.
+    """
+
+    kind: str
+    name: str
+    source: str
+    line: int
+    column: int
+    message_sha256: str
+    stack_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "name": self.name,
+            "source": self.source,
+            "line": self.line,
+            "column": self.column,
+            "message_sha256": self.message_sha256,
+            "stack_sha256": self.stack_sha256,
+        }
+
+
+@dataclass(frozen=True)
+class JSScript:
+    src: str
+    type: str
+    inline: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"src": self.src, "type": self.type, "inline": self.inline}
+
+
+@dataclass(frozen=True)
+class JSStorage:
+    """Storage metadata: keys only, never values."""
+
+    local_keys: tuple[str, ...]
+    session_keys: tuple[str, ...]
+    truncated: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "local_keys": list(self.local_keys),
+            "session_keys": list(self.session_keys),
+            "truncated": self.truncated,
+        }
+
+
+@dataclass(frozen=True)
+class JavaScriptSnapshot:
+    """Bounded, secret-free JavaScript and storage inspection snapshot."""
+
+    url: str
+    issues: tuple[JSIssue, ...]
+    issue_count: int
+    storage: JSStorage
+    scripts: tuple[JSScript, ...]
+    inline_handler_elements: int
+    truncated: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "url": self.url,
+            "issues": [issue.to_dict() for issue in self.issues],
+            "issue_count": self.issue_count,
+            "storage": self.storage.to_dict(),
+            "scripts": [script.to_dict() for script in self.scripts],
+            "inline_handler_elements": self.inline_handler_elements,
             "truncated": self.truncated,
         }
 

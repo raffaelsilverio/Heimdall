@@ -18,26 +18,30 @@ import (
 )
 
 type browserWorkerStub struct {
-	server           *httptest.Server
-	token            string
-	mutex            sync.Mutex
-	opens            int
-	closes           int
-	navigations      int
-	actions          int
-	inspections      int
-	lastOpen         browser.SessionRequest
-	lastNavigation   browser.Navigation
-	lastAction       browser.ActionRequest
-	lastInspection   browser.DOMSnapshot
-	navigateURL      string
-	navigateStatus   int
-	actionURL        string
-	actionStatus     int
-	actionNavigated  bool
-	inspection       browser.DOMSnapshot
-	inspectionStatus int
-	returnErr        int
+	server                *httptest.Server
+	token                 string
+	mutex                 sync.Mutex
+	opens                 int
+	closes                int
+	navigations           int
+	actions               int
+	inspections           int
+	javascriptInspections int
+	lastOpen              browser.SessionRequest
+	lastNavigation        browser.Navigation
+	lastAction            browser.ActionRequest
+	lastInspection        browser.DOMSnapshot
+	lastJavaScript        browser.JavaScriptSnapshot
+	navigateURL           string
+	navigateStatus        int
+	actionURL             string
+	actionStatus          int
+	actionNavigated       bool
+	inspection            browser.DOMSnapshot
+	inspectionStatus      int
+	javascript            browser.JavaScriptSnapshot
+	javascriptStatus      int
+	returnErr             int
 }
 
 func newBrowserWorkerStub(t *testing.T, token string) *browserWorkerStub {
@@ -128,22 +132,9 @@ func newBrowserWorkerStub(t *testing.T, token string) *browserWorkerStub {
 				Requests:  []browser.NetworkObservation{},
 			})
 		case request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/dom"):
-			stub.mutex.Lock()
-			stub.inspections++
-			snapshot := stub.inspection
-			if snapshot.URL == "" {
-				snapshot = browserInspectionSnapshot()
-			}
-			stub.lastInspection = snapshot
-			status := stub.inspectionStatus
-			stub.mutex.Unlock()
-			if status != 0 {
-				response.WriteHeader(status)
-				_, _ = response.Write([]byte(`{"error":{"code":"inspection_failed","message":"failed"}}`))
-				return
-			}
-			response.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(response).Encode(snapshot)
+			handleBrowserInspection(stub, response)
+		case request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/js"):
+			handleJavaScriptInspection(stub, response)
 		case request.Method == http.MethodDelete && strings.HasPrefix(request.URL.Path, "/v1/sessions/"):
 			stub.mutex.Lock()
 			stub.closes++

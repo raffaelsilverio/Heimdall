@@ -8,15 +8,16 @@ browser sessions for identities the core has already authorized.
 
 The worker protocol, loopback server, session isolation, the opt-in
 Playwright/Chromium driver, authorized top-level navigation, bounded page
-interactions (click, fill, submit), and a secret-free DOM snapshot are
-implemented. The driver is **disabled by default**: unless the worker is started
-with `--driver playwright` (or `HEIMDALL_BROWSER_DRIVER=playwright`), `/healthz`
-reports `available: false` and every session, navigation, interaction, or
-inspection request fails closed with HTTP 503. The test suite exercises the
-protocol, session lifecycle, navigation, page interactions, DOM sanitization,
-and driver control flow with a fake runtime; it never imports Playwright or
-launches a browser. A real-Chromium smoke test covers the session lifecycle and
-one navigation against a local page.
+interactions (click, fill, submit), a secret-free DOM snapshot, and a
+secret-free JavaScript/storage snapshot are implemented. The driver is
+**disabled by default**: unless the worker is started with `--driver playwright`
+(or `HEIMDALL_BROWSER_DRIVER=playwright`), `/healthz` reports `available: false`
+and every session, navigation, interaction, or inspection request fails closed
+with HTTP 503. The test suite exercises the protocol, session lifecycle,
+navigation, page interactions, DOM/JavaScript sanitization, and driver control
+flow with a fake runtime; it never imports Playwright or launches a browser. A
+real-Chromium smoke test covers the session lifecycle and one navigation against
+a local page.
 
 ## Run
 
@@ -58,6 +59,7 @@ storage state, or credentials.
 | `POST` | `/v1/sessions/{id}/navigate` | Navigate the session's page to one URL |
 | `POST` | `/v1/sessions/{id}/act` | Click, fill, or submit one element on the current page |
 | `GET` | `/v1/sessions/{id}/dom` | Read a secret-free structural DOM snapshot |
+| `GET` | `/v1/sessions/{id}/js` | Read a secret-free JavaScript/storage snapshot |
 | `DELETE` | `/v1/sessions/{id}` | Close the session and its browser context |
 
 `POST /v1/sessions` accepts exactly:
@@ -217,7 +219,48 @@ once a cap is reached, later items are dropped and `truncated` is `true`. The
 worker refuses to inspect `about:blank` (`422 inspection_failed`) and enforces the
 egress scope on the current page: a page outside the scope or one that leaves it
 during inspection returns `412 egress_blocked` and the core closes the session.
-Observing later UI changes and the JavaScript Inspector are separate increments.
+Observing later UI changes is a separate increment.
+
+`GET /v1/sessions/{id}/js` returns a bounded JavaScript/storage snapshot:
+
+```json
+{
+  "url": "https://app.example.test/dashboard",
+  "issues": [
+    {
+      "kind": "pageerror",
+      "name": "TypeError",
+      "source": "https://app.example.test/app.js",
+      "line": 9,
+      "column": 3,
+      "message_sha256": "64 lowercase hex characters",
+      "stack_sha256": "64 lowercase hex characters"
+    }
+  ],
+  "issue_count": 1,
+  "storage": {
+    "local_keys": ["theme", "session_id"],
+    "session_keys": ["csrf"],
+    "truncated": false
+  },
+  "scripts": [
+    {"src": "https://app.example.test/app.js", "type": "module", "inline": false}
+  ],
+  "inline_handler_elements": 2,
+  "truncated": false
+}
+```
+
+Uncaught page errors and `console.error` messages are captured after the session
+opens. Their text and stack are hashed immediately with SHA-256 and never stored,
+returned, or logged; only the digest, error class name, and sanitized location
+cross the wire. Storage is reported by key only; values never leave the browser.
+Script sources are sanitized and inline script content is never returned; inline
+event handlers are counted, not collected. At most 32 issues, 32 scripts, and 64
+storage keys are returned, and the inline-handler scan is capped at 5000
+elements; reaching a cap sets `truncated`. The same `about:blank` (`422
+inspection_failed`) and egress-scope (`412 egress_blocked`) rules as the DOM
+snapshot apply.
 
 ## Security invariants
 
@@ -256,6 +299,10 @@ Observing later UI changes and the JavaScript Inspector are separate increments.
   targets. It never carries text, control values, placeholders, labels, cookies,
   storage, headers, or arbitrary attributes. Every list and string is capped, and
   a page outside the egress scope cannot be inspected.
+- JavaScript errors and `console.error` messages are hashed immediately; raw
+  messages and stacks are never stored, returned, or logged. Storage is reported
+  by key only, values never leave the browser, script sources are sanitized, and
+  inline handler elements are counted rather than collected.
 - The core revalidates the whole chain before every navigation, interaction, and
   inspection: kill switch, open session, active and unexpired program, unchanged
   scope and data-access revision, and (for navigation) a target inside the
@@ -277,8 +324,9 @@ python3 -m unittest discover -s tests -t .   # from browser/
 ```
 
 Tests use only the standard library and never import Playwright or launch a
-browser. `tests/test_dom.py` covers the snapshot sanitizer directly: values,
-placeholders, text, non-printable strings, unsanitized URLs, and oversized lists
+browser. `tests/test_dom.py` and `tests/test_javascript.py` cover the snapshot
+sanitizers directly: values, placeholders, text, raw error messages and stacks,
+storage values, non-printable strings, unsanitized URLs, and oversized lists
 never reach the wire. With the optional dependency installed, the real driver can
 be checked separately:
 

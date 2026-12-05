@@ -63,20 +63,34 @@ type DOMSnapshot struct {
 // current page. The caller must authorize the session before calling; the worker
 // separately enforces its egress guard on the current page.
 func (c *Client) Inspect(ctx context.Context, sessionID string) (DOMSnapshot, error) {
+	return inspectSnapshot(ctx, c, sessionID, "/dom", validateDOMSnapshot)
+}
+
+// inspectSnapshot implements the shared authorized read of one inspection
+// endpoint. The caller supplies the response validator; only a validated
+// snapshot ever reaches the core.
+func inspectSnapshot[T any](
+	ctx context.Context,
+	client *Client,
+	sessionID string,
+	suffix string,
+	validate func(T) error,
+) (T, error) {
+	var zero T
 	if err := validateSessionID(sessionID); err != nil {
-		return DOMSnapshot{}, err
+		return zero, err
 	}
-	raw, err := c.do(ctx, http.MethodGet,
-		"/v1/sessions/"+url.PathEscape(sessionID)+"/dom", nil)
+	raw, err := client.do(ctx, http.MethodGet,
+		"/v1/sessions/"+url.PathEscape(sessionID)+suffix, nil)
 	if err != nil {
-		return DOMSnapshot{}, err
+		return zero, err
 	}
-	var snapshot DOMSnapshot
+	var snapshot T
 	if err := decodeStrict(raw, &snapshot); err != nil {
-		return DOMSnapshot{}, err
+		return zero, err
 	}
-	if err := validateDOMSnapshot(snapshot); err != nil {
-		return DOMSnapshot{}, err
+	if err := validate(snapshot); err != nil {
+		return zero, err
 	}
 	return snapshot, nil
 }

@@ -30,12 +30,18 @@ from .driver import (
     NavigationBlocked,
 )
 from .egress import EgressPolicy
+from .javascript import (
+    JS_SUMMARY_SCRIPT,
+    JavaScriptObserver,
+    summarize_javascript,
+)
 from .network import NetworkObserver, sanitize_url
 from .protocol import (
     MAX_OBSERVATIONS,
     Action,
     ActionOutcome,
     DOMSnapshot,
+    JavaScriptSnapshot,
     Navigation,
     Session,
     ValidationError,
@@ -155,6 +161,9 @@ class BrowserRuntime(Protocol):
     def inspect(self, session_id: str) -> DOMSnapshot:
         ...
 
+    def inspect_javascript(self, session_id: str) -> JavaScriptSnapshot:
+        ...
+
     def close_context(self, session_id: str) -> None:
         ...
 
@@ -175,6 +184,7 @@ class ChromiumRuntime:
         self._pages: Dict[str, Any] = {}
         self._observers: Dict[str, NetworkObserver] = {}
         self._policies: Dict[str, EgressPolicy] = {}
+        self._javascript: Dict[str, JavaScriptObserver] = {}
 
     def start(self) -> None:
         if self._browser is not None:
@@ -213,11 +223,14 @@ class ChromiumRuntime:
         context = self._browser.new_context(**options)
         try:
             observer = NetworkObserver()
+            javascript = JavaScriptObserver()
             policy = EgressPolicy(session.request.egress)
             context.route("**/*", _egress_handler(policy, observer))
             page = context.new_page()
             page.on("response", observer.on_response)
             page.on("requestfailed", observer.on_request_failed)
+            page.on("pageerror", javascript.on_page_error)
+            page.on("console", javascript.on_console)
         except Exception:
             try:
                 context.close()
@@ -228,6 +241,7 @@ class ChromiumRuntime:
         self._pages[session.session_id] = page
         self._observers[session.session_id] = observer
         self._policies[session.session_id] = policy
+        self._javascript[session.session_id] = javascript
 
     def navigate(self, session_id: str, url: str) -> Navigation:
         page = self._pages.get(session_id)
@@ -346,6 +360,42 @@ class ChromiumRuntime:
             )
         return snapshot
 
+    def inspect_javascript(self, session_id: str) -> JavaScriptSnapshot:
+        page = self._pages.get(session_id)
+        if page is None:
+            raise DriverUnavailable("no browser page exists for this session")
+        javascript = self._javascript.get(session_id)
+        if javascript is None:
+            raise DriverUnavailable("no JavaScript observer exists for this session")
+        policy = self._policies.get(session_id)
+        page_url = str(page.url)
+        if page_url == "about:blank":
+            raise InspectionFailed(
+                "the session has not navigated to an authorized page yet"
+            )
+        if policy is not None and not policy.allows(page_url):
+            raise NavigationBlocked(
+                "the current page is outside the authorized egress scope"
+            )
+        try:
+            summary = page.evaluate(JS_SUMMARY_SCRIPT)
+            issues, issue_count, issues_truncated = javascript.snapshot()
+            snapshot = summarize_javascript(
+                summary, issues, issue_count, issues_truncated, page_url
+            )
+        except (InspectionFailed, NavigationBlocked):
+            raise
+        except Exception as exc:
+            raise InspectionFailed(
+                "the browser could not inspect JavaScript state"
+            ) from exc
+        final_url = str(page.url)
+        if policy is not None and not policy.allows(final_url):
+            raise NavigationBlocked(
+                "the page finished outside the authorized egress scope"
+            )
+        return snapshot
+
     def close_context(self, session_id: str) -> None:
         context = self._contexts.get(session_id)
         if context is None:
@@ -355,6 +405,7 @@ class ChromiumRuntime:
         self._pages.pop(session_id, None)
         self._observers.pop(session_id, None)
         self._policies.pop(session_id, None)
+        self._javascript.pop(session_id, None)
 
     def stop(self) -> None:
         for session_id in list(self._contexts):
@@ -365,6 +416,7 @@ class ChromiumRuntime:
         self._pages.clear()
         self._observers.clear()
         self._policies.clear()
+        self._javascript.clear()
         browser, playwright = self._browser, self._playwright
         self._browser = None
         self._playwright = None
@@ -571,6 +623,28 @@ class PlaywrightDriver:
                 raise DriverUnavailable("the browser runtime is not started")
         snapshot = self._executor.call(
             runtime.inspect,
+            session_id,
+            timeout=self._operation_timeout,
+        )
+        try:
+            validate_navigation_url(snapshot.url)
+        except ValidationError as exc:
+            raise DriverUnavailable(
+                "the browser inspected an unsupported URL scheme"
+            ) from exc
+        return snapshot
+
+    def inspect_javascript(self, session_id: str) -> JavaScriptSnapshot:
+        with self._lock:
+            if self._closed:
+                raise DriverUnavailable("the browser driver is shut down")
+            if session_id not in self._contexts:
+                raise DriverUnavailable("the session has no browser context")
+            runtime = self._runtime
+            if runtime is None:
+                raise DriverUnavailable("the browser runtime is not started")
+        snapshot = self._executor.call(
+            runtime.inspect_javascript,
             session_id,
             timeout=self._operation_timeout,
         )

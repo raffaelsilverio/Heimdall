@@ -6,8 +6,10 @@ import threading
 import unittest
 import uuid
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from heimdall_browser.dom import DOM_SUMMARY_SCRIPT
+from heimdall_browser.javascript import JS_SUMMARY_SCRIPT
 from heimdall_browser.driver import (
     ActionFailed,
     DriverUnavailable,
@@ -32,6 +34,10 @@ from heimdall_browser.protocol import (
     DOMCounts,
     DOMSnapshot,
     EgressEntry,
+    JavaScriptSnapshot,
+    JSIssue,
+    JSScript,
+    JSStorage,
     Navigation,
     ObservedRequest,
     RequestHeader,
@@ -76,6 +82,9 @@ class FakeRuntime:
         self.inspections: list[str] = []
         self.inspect_result: DOMSnapshot | None = None
         self.inspect_error: BaseException | None = None
+        self.javascript_inspections: list[str] = []
+        self.javascript_result: JavaScriptSnapshot | None = None
+        self.javascript_error: BaseException | None = None
 
     def _record(self) -> None:
         self.thread_ids.add(threading.get_ident())
@@ -128,6 +137,15 @@ class FakeRuntime:
         if self.inspect_result is not None:
             return self.inspect_result
         return inspected_snapshot()
+
+    def inspect_javascript(self, session_id: str) -> JavaScriptSnapshot:
+        self._record()
+        if self.javascript_error is not None:
+            raise self.javascript_error
+        self.javascript_inspections.append(session_id)
+        if self.javascript_result is not None:
+            return self.javascript_result
+        return inspected_javascript()
 
     def stop(self) -> None:
         self._record()
@@ -250,6 +268,8 @@ class FakePage:
             raise self.evaluate_error
         if self.evaluate_result is not None:
             return self.evaluate_result
+        if script == JS_SUMMARY_SCRIPT:
+            return js_summary()
         return dom_summary()
 
     def locator(self, selector: str) -> "FakeLocator":
@@ -385,6 +405,34 @@ def inspected_snapshot() -> DOMSnapshot:
         counts=DOMCounts(0, 0, 0, 0, 0, 0, 0, 0),
         forms=(),
         controls=(),
+        truncated=False,
+    )
+
+
+def js_summary(**overrides: object) -> dict[str, object]:
+    summary: dict[str, object] = {
+        "local_keys": [],
+        "local_total": 0,
+        "session_keys": [],
+        "session_total": 0,
+        "scripts": [],
+        "script_total": 0,
+        "inline_handler_elements": 0,
+        "scanned_elements": 0,
+        "element_total": 0,
+    }
+    summary.update(overrides)
+    return summary
+
+
+def inspected_javascript() -> JavaScriptSnapshot:
+    return JavaScriptSnapshot(
+        url="https://app.example.test/",
+        issues=(),
+        issue_count=0,
+        storage=JSStorage((), (), False),
+        scripts=(),
+        inline_handler_elements=0,
         truncated=False,
     )
 
@@ -553,6 +601,36 @@ class PlaywrightDriverTests(unittest.TestCase):
         driver.shutdown()
         with self.assertRaises(DriverUnavailable):
             driver.inspect(current.session_id)
+
+    def test_javascript_inspect_requires_a_tracked_context_and_a_valid_snapshot(self) -> None:
+        runtime = FakeRuntime()
+        driver = self.driver(runtime)
+        current = session()
+        driver.open(current)
+        snapshot = driver.inspect_javascript(current.session_id)
+        self.assertEqual(snapshot.url, "https://app.example.test/")
+        self.assertEqual(runtime.javascript_inspections, [current.session_id])
+
+        runtime.javascript_result = JavaScriptSnapshot(
+            url="about:blank",
+            issues=(),
+            issue_count=0,
+            storage=JSStorage((), (), False),
+            scripts=(),
+            inline_handler_elements=0,
+            truncated=False,
+        )
+        with self.assertRaises(DriverUnavailable):
+            driver.inspect_javascript(current.session_id)
+
+        with self.assertRaises(DriverUnavailable):
+            driver.inspect_javascript("unknown")
+        driver.close(current.session_id)
+        with self.assertRaises(DriverUnavailable):
+            driver.inspect_javascript(current.session_id)
+        driver.shutdown()
+        with self.assertRaises(DriverUnavailable):
+            driver.inspect_javascript(current.session_id)
 
     def test_duplicate_and_oversubscribed_contexts_are_refused(self) -> None:
         runtime = FakeRuntime()
@@ -964,6 +1042,89 @@ class ChromiumRuntimeTests(unittest.TestCase):
     def test_inspect_requires_a_started_context(self) -> None:
         with self.assertRaises(DriverUnavailable):
             ChromiumRuntime().inspect(str(uuid.uuid4()))
+
+    def test_javascript_inspect_returns_a_secret_free_snapshot(self) -> None:
+        runtime, page, current = self.runtime_with_session()
+        page.url = "https://app.example.test/dashboard?token=page-secret#frag"
+        page.evaluate_result = js_summary(
+            local_keys=["theme", "session_id"],
+            local_total=2,
+            session_keys=["csrf"],
+            session_total=1,
+            scripts=[
+                {"src": "/app.js?token=script-secret", "type": "module", "inline": False},
+            ],
+            script_total=1,
+            inline_handler_elements=2,
+            scanned_elements=10,
+            element_total=10,
+        )
+        observer = runtime._javascript[current.session_id]
+        observer.on_page_error(
+            SimpleNamespace(
+                name="TypeError",
+                message="message-secret",
+                stack="TypeError: message-secret\n    at https://app.example.test/app.js:9:3",
+            )
+        )
+        observer.on_console(
+            SimpleNamespace(
+                type="error",
+                text="console-secret",
+                location={
+                    "url": "https://app.example.test/app.js?token=console-query#x",
+                    "lineNumber": 5,
+                    "columnNumber": 1,
+                },
+            )
+        )
+        snapshot = runtime.inspect_javascript(current.session_id)
+        self.assertEqual(snapshot.url, "https://app.example.test/dashboard")
+        self.assertEqual(snapshot.storage.local_keys, ("theme", "session_id"))
+        self.assertEqual(snapshot.storage.session_keys, ("csrf",))
+        self.assertEqual(snapshot.scripts[0].src, "https://app.example.test/app.js")
+        self.assertEqual(snapshot.scripts[0].type, "module")
+        self.assertEqual(snapshot.inline_handler_elements, 2)
+        self.assertEqual(snapshot.issue_count, 2)
+        self.assertEqual(len(snapshot.issues), 2)
+        self.assertEqual(snapshot.issues[0].source, "https://app.example.test/app.js")
+        self.assertEqual(snapshot.issues[1].source, "https://app.example.test/app.js")
+        serialized = json.dumps(snapshot.to_dict())
+        for forbidden in (
+            "message-secret",
+            "console-secret",
+            "script-secret",
+            "page-secret",
+            "console-query",
+        ):
+            self.assertNotIn(forbidden, serialized)
+        self.assertNotIn("value", serialized.lower())
+        runtime.stop()
+
+    def test_javascript_inspect_requires_an_authorized_page(self) -> None:
+        runtime, page, current = self.runtime_with_session()
+        page.url = "about:blank"
+        with self.assertRaises(InspectionFailed):
+            runtime.inspect_javascript(current.session_id)
+        self.assertEqual(page.evaluate_calls, [])
+
+        page.url = "https://evil.example.test/"
+        with self.assertRaises(NavigationBlocked):
+            runtime.inspect_javascript(current.session_id)
+        self.assertEqual(page.evaluate_calls, [])
+        runtime.stop()
+
+    def test_javascript_inspect_errors_are_generic(self) -> None:
+        runtime, page, current = self.runtime_with_session()
+        page.evaluate_error = RuntimeError("token=secret exploded")
+        with self.assertRaises(InspectionFailed) as captured:
+            runtime.inspect_javascript(current.session_id)
+        self.assertNotIn("secret", str(captured.exception))
+        runtime.stop()
+
+    def test_javascript_inspect_requires_a_started_context(self) -> None:
+        with self.assertRaises(DriverUnavailable):
+            ChromiumRuntime().inspect_javascript(str(uuid.uuid4()))
 
     def test_action_requires_a_started_context(self) -> None:
         with self.assertRaises(DriverUnavailable):
