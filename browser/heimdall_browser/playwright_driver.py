@@ -22,13 +22,20 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Protocol, Set
 
-from .driver import ActionFailed, DriverUnavailable, NavigationBlocked
+from .dom import DOM_SUMMARY_SCRIPT, summarize_dom
+from .driver import (
+    ActionFailed,
+    DriverUnavailable,
+    InspectionFailed,
+    NavigationBlocked,
+)
 from .egress import EgressPolicy
 from .network import NetworkObserver, sanitize_url
 from .protocol import (
     MAX_OBSERVATIONS,
     Action,
     ActionOutcome,
+    DOMSnapshot,
     Navigation,
     Session,
     ValidationError,
@@ -143,6 +150,9 @@ class BrowserRuntime(Protocol):
         ...
 
     def act(self, session_id: str, action: Action) -> ActionOutcome:
+        ...
+
+    def inspect(self, session_id: str) -> DOMSnapshot:
         ...
 
     def close_context(self, session_id: str) -> None:
@@ -307,6 +317,34 @@ class ChromiumRuntime:
             requests=requests,
             truncated=truncated,
         )
+
+    def inspect(self, session_id: str) -> DOMSnapshot:
+        page = self._pages.get(session_id)
+        if page is None:
+            raise DriverUnavailable("no browser page exists for this session")
+        policy = self._policies.get(session_id)
+        page_url = str(page.url)
+        if page_url == "about:blank":
+            raise InspectionFailed(
+                "the session has not navigated to an authorized page yet"
+            )
+        if policy is not None and not policy.allows(page_url):
+            raise NavigationBlocked(
+                "the current page is outside the authorized egress scope"
+            )
+        try:
+            summary = page.evaluate(DOM_SUMMARY_SCRIPT)
+            snapshot = summarize_dom(summary, page_url)
+        except (InspectionFailed, NavigationBlocked):
+            raise
+        except Exception as exc:
+            raise InspectionFailed("the browser could not inspect the page") from exc
+        final_url = str(page.url)
+        if policy is not None and not policy.allows(final_url):
+            raise NavigationBlocked(
+                "the page finished outside the authorized egress scope"
+            )
+        return snapshot
 
     def close_context(self, session_id: str) -> None:
         context = self._contexts.get(session_id)
@@ -521,6 +559,28 @@ class PlaywrightDriver:
         if len(outcome.requests) > MAX_OBSERVATIONS:
             raise DriverUnavailable("the browser returned too many observations")
         return outcome
+
+    def inspect(self, session_id: str) -> DOMSnapshot:
+        with self._lock:
+            if self._closed:
+                raise DriverUnavailable("the browser driver is shut down")
+            if session_id not in self._contexts:
+                raise DriverUnavailable("the session has no browser context")
+            runtime = self._runtime
+            if runtime is None:
+                raise DriverUnavailable("the browser runtime is not started")
+        snapshot = self._executor.call(
+            runtime.inspect,
+            session_id,
+            timeout=self._operation_timeout,
+        )
+        try:
+            validate_navigation_url(snapshot.url)
+        except ValidationError as exc:
+            raise DriverUnavailable(
+                "the browser inspected an unsupported URL scheme"
+            ) from exc
+        return snapshot
 
     def close(self, session_id: str) -> None:
         with self._lock:

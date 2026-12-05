@@ -7,15 +7,16 @@ browser sessions for identities the core has already authorized.
 ## Status
 
 The worker protocol, loopback server, session isolation, the opt-in
-Playwright/Chromium driver, authorized top-level navigation, and bounded page
-interactions (click, fill, submit) are implemented. The driver is **disabled by
-default**: unless the worker is started with `--driver playwright` (or
-`HEIMDALL_BROWSER_DRIVER=playwright`), `/healthz` reports `available: false` and
-every session, navigation, or interaction request fails closed with HTTP 503.
-The test suite exercises the protocol, session lifecycle, navigation, page
-interactions, and driver control flow with a fake runtime; it never imports
-Playwright or launches a browser. A real-Chromium smoke test covers the session
-lifecycle and one navigation against a local page.
+Playwright/Chromium driver, authorized top-level navigation, bounded page
+interactions (click, fill, submit), and a secret-free DOM snapshot are
+implemented. The driver is **disabled by default**: unless the worker is started
+with `--driver playwright` (or `HEIMDALL_BROWSER_DRIVER=playwright`), `/healthz`
+reports `available: false` and every session, navigation, interaction, or
+inspection request fails closed with HTTP 503. The test suite exercises the
+protocol, session lifecycle, navigation, page interactions, DOM sanitization,
+and driver control flow with a fake runtime; it never imports Playwright or
+launches a browser. A real-Chromium smoke test covers the session lifecycle and
+one navigation against a local page.
 
 ## Run
 
@@ -56,6 +57,7 @@ storage state, or credentials.
 | `GET` | `/v1/sessions/{id}` | Read session metadata |
 | `POST` | `/v1/sessions/{id}/navigate` | Navigate the session's page to one URL |
 | `POST` | `/v1/sessions/{id}/act` | Click, fill, or submit one element on the current page |
+| `GET` | `/v1/sessions/{id}/dom` | Read a secret-free structural DOM snapshot |
 | `DELETE` | `/v1/sessions/{id}` | Close the session and its browser context |
 
 `POST /v1/sessions` accepts exactly:
@@ -180,6 +182,43 @@ action, or if the page finishes outside the scope, `/act` returns `412
 egress_blocked` and the core closes the session. A selector that never becomes
 actionable returns `422` with code `action_failed`.
 
+`GET /v1/sessions/{id}/dom` returns a bounded, structural snapshot of the current
+page:
+
+```json
+{
+  "url": "https://app.example.test/dashboard",
+  "elements": 412,
+  "counts": {
+    "forms": 1, "inputs": 4, "buttons": 3, "links": 12,
+    "selects": 1, "textareas": 0, "scripts": 5, "iframes": 0
+  },
+  "forms": [
+    {
+      "action": "https://app.example.test/login",
+      "method": "post",
+      "fields": [
+        {"name": "username", "type": "text", "required": true, "disabled": false, "autocomplete": "username"}
+      ]
+    }
+  ],
+  "controls": [
+    {"tag": "a", "type": "", "name": "", "url": "https://app.example.test/help"}
+  ],
+  "truncated": false
+}
+```
+
+The snapshot is deliberately not page content. It never carries text, control
+values, placeholders, labels, cookies, storage, headers, or arbitrary attributes.
+Form actions and link targets are resolved and sanitized (no query, fragment, or
+userinfo). At most 8 forms, 32 fields per form, and 64 controls are returned;
+once a cap is reached, later items are dropped and `truncated` is `true`. The
+worker refuses to inspect `about:blank` (`422 inspection_failed`) and enforces the
+egress scope on the current page: a page outside the scope or one that leaves it
+during inspection returns `412 egress_blocked` and the core closes the session.
+Observing later UI changes and the JavaScript Inspector are separate increments.
+
 ## Security invariants
 
 - Loopback-only listener, bearer token on every request, constant-time compare.
@@ -213,11 +252,15 @@ actionable returns `422` with code `action_failed`.
   appears in a response, observation, or log. An interaction may not start from
   `about:blank` or from a page outside the egress scope, and any navigation it
   triggers is checked by the same route guard as a top-level navigation.
-- The core revalidates the whole chain before every navigation and interaction:
-  kill switch, open session, active and unexpired program, unchanged scope and
-  data-access revision, and (for navigation) a target inside the program's active
-  scope. If the browser finishes on a URL outside that scope, the core closes both
-  the worker context and the durable session.
+- The DOM snapshot carries only counts, form/field metadata, and sanitized link
+  targets. It never carries text, control values, placeholders, labels, cookies,
+  storage, headers, or arbitrary attributes. Every list and string is capped, and
+  a page outside the egress scope cannot be inspected.
+- The core revalidates the whole chain before every navigation, interaction, and
+  inspection: kill switch, open session, active and unexpired program, unchanged
+  scope and data-access revision, and (for navigation) a target inside the
+  program's active scope. If the browser finishes on a URL outside that scope, the
+  core closes both the worker context and the durable session.
 - The OS sandbox stays enabled: `--no-sandbox` is never passed. Launch flags only
   disable extensions, sync, default apps and component updates.
 - Playwright objects are thread-affine, so all browser calls run on one dedicated
@@ -234,8 +277,10 @@ python3 -m unittest discover -s tests -t .   # from browser/
 ```
 
 Tests use only the standard library and never import Playwright or launch a
-browser. With the optional dependency installed, the real driver can be checked
-separately:
+browser. `tests/test_dom.py` covers the snapshot sanitizer directly: values,
+placeholders, text, non-printable strings, unsanitized URLs, and oversized lists
+never reach the wire. With the optional dependency installed, the real driver can
+be checked separately:
 
 ```sh
 python3 -m playwright install chromium

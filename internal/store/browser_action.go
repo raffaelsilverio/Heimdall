@@ -25,6 +25,18 @@ type BrowserAction struct {
 // enforces its egress guard on the page's current URL and any navigation the
 // action triggers.
 func (s *Store) AuthorizeBrowserAction(ctx context.Context, sessionID string, now time.Time) (BrowserAction, error) {
+	return s.authorizeBrowserInteraction(ctx, sessionID, now, "browser actions are blocked")
+}
+
+// AuthorizeBrowserInspection revalidates the same session chain as an action
+// before a read-only DOM snapshot. A snapshot can expose page structure, so it
+// is denied while the kill switch is engaged and whenever the session chain is
+// stale.
+func (s *Store) AuthorizeBrowserInspection(ctx context.Context, sessionID string, now time.Time) (BrowserAction, error) {
+	return s.authorizeBrowserInteraction(ctx, sessionID, now, "browser inspection is blocked")
+}
+
+func (s *Store) authorizeBrowserInteraction(ctx context.Context, sessionID string, now time.Time, blocked string) (BrowserAction, error) {
 	if err := validateBrowserSessionID(sessionID); err != nil {
 		return BrowserAction{}, err
 	}
@@ -32,7 +44,7 @@ func (s *Store) AuthorizeBrowserAction(ctx context.Context, sessionID string, no
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return BrowserAction{}, fmt.Errorf("begin browser action authorization: %w", err)
+		return BrowserAction{}, fmt.Errorf("begin browser interaction authorization: %w", err)
 	}
 	defer tx.Rollback()
 
@@ -41,14 +53,14 @@ func (s *Store) AuthorizeBrowserAction(ctx context.Context, sessionID string, no
 		return BrowserAction{}, fmt.Errorf("check kill switch: %w", err)
 	}
 	if engaged {
-		return BrowserAction{}, fmt.Errorf("%w; browser actions are blocked", ErrKillSwitchEngaged)
+		return BrowserAction{}, fmt.Errorf("%w; %s", ErrKillSwitchEngaged, blocked)
 	}
 	session, program, profile, err := loadAuthorizedBrowserSessionState(ctx, tx, sessionID, now)
 	if err != nil {
 		return BrowserAction{}, err
 	}
 	if err := tx.Commit(); err != nil {
-		return BrowserAction{}, fmt.Errorf("commit browser action authorization: %w", err)
+		return BrowserAction{}, fmt.Errorf("commit browser interaction authorization: %w", err)
 	}
 	return BrowserAction{Session: session, Program: program, Profile: profile}, nil
 }

@@ -9,6 +9,9 @@ from heimdall_browser.protocol import (
     PROTOCOL_VERSION,
     Action,
     ActionOutcome,
+    DOMCounts,
+    DOMControl,
+    DOMSnapshot,
     Navigation,
 )
 from heimdall_browser.server import WorkerHTTPServer
@@ -34,6 +37,7 @@ class FakeDriver:
     def __init__(self) -> None:
         self.navigations: list[tuple[str, str]] = []
         self.actions: list[tuple[str, Action]] = []
+        self.inspections: list[str] = []
 
     def available(self) -> bool:
         return True
@@ -49,6 +53,24 @@ class FakeDriver:
         self.actions.append((session_id, action))
         return ActionOutcome(
             url="https://app.example.test/dashboard", navigated=True
+        )
+
+    def inspect(self, session_id: str) -> DOMSnapshot:
+        self.inspections.append(session_id)
+        return DOMSnapshot(
+            url="https://app.example.test/dashboard",
+            elements=12,
+            counts=DOMCounts(1, 1, 1, 1, 0, 0, 1, 0),
+            forms=(),
+            controls=(
+                DOMControl(
+                    tag="a",
+                    type="",
+                    name="help",
+                    url="https://app.example.test/help",
+                ),
+            ),
+            truncated=False,
         )
 
     def close(self, session_id: str) -> None:
@@ -227,6 +249,35 @@ class WorkerServerTests(unittest.TestCase):
         status, _, payload = self.call("POST", "/v1/sessions/unknown/act", body)
         self.assertEqual(status, 404, payload)
         self.assertEqual(json.loads(payload)["error"]["code"], "session_not_found")
+
+    def test_dom_snapshot_is_secret_free_and_read_only(self) -> None:
+        session = self.open_session()
+        path = f"/v1/sessions/{session['session_id']}/dom"
+        status, headers, payload = self.call("GET", path)
+        self.assertEqual(status, 200, payload)
+        snapshot = json.loads(payload)
+        self.assertEqual(snapshot["url"], "https://app.example.test/dashboard")
+        self.assertEqual(snapshot["counts"]["forms"], 1)
+        self.assertEqual(snapshot["controls"][0]["url"], "https://app.example.test/help")
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        for forbidden in ("value", "placeholder", "cookie", "token", "authorization", "storage"):
+            self.assertNotIn(forbidden, payload.decode().lower())
+        self.assertEqual(self.driver.inspections, [session["session_id"]])
+
+        # A wrong method on the snapshot route must not close the session.
+        status, _, payload = self.call("DELETE", path)
+        self.assertEqual(status, 405, payload)
+        status, _, payload = self.call("GET", f"/v1/sessions/{session['session_id']}")
+        self.assertEqual(status, 200, payload)
+
+        status, _, payload = self.call(
+            "GET", "/v1/sessions/unknown/dom"
+        )
+        self.assertEqual(status, 404, payload)
+        self.assertEqual(json.loads(payload)["error"]["code"], "session_not_found")
+
+        status, _, payload = self.call("GET", path, token=None)
+        self.assertEqual(status, 401, payload)
 
     def test_duplicate_session_is_rejected(self) -> None:
         self.open_session()

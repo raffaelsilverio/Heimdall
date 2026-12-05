@@ -53,6 +53,7 @@ func newBrowserSessionCommand() *cobra.Command {
 		newBrowserSessionListCommand(),
 		newBrowserSessionNavigateCommand(),
 		newBrowserSessionActCommand(),
+		newBrowserSessionInspectCommand(),
 		newBrowserSessionCloseCommand(),
 	)
 	return command
@@ -284,6 +285,58 @@ func printBrowserAction(cmd *cobra.Command, outcome browser.ActionOutcome, jsonO
 		text += "Truncated: true\n"
 	}
 	return printBrowserResult(cmd, outcome, "browser action", text, jsonOutput)
+}
+
+func newBrowserSessionInspectCommand() *cobra.Command {
+	var connection browserConnectionFlags
+	var jsonOutput bool
+	command := &cobra.Command{
+		Use:   "inspect <session-id>",
+		Short: "Collect a secret-free DOM snapshot from an authorized session",
+		Long: "The snapshot contains only structural metadata: element counts, forms, field names/types/state, " +
+			"and interactive controls. It never contains page text, control values, cookies, storage, headers, " +
+			"or credentials; URLs are sanitized and every list is capped.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return withProgramStore(cmd, func(database *store.Store) error {
+				authorization, err := database.AuthorizeBrowserInspection(cmd.Context(), args[0], time.Now().UTC())
+				if err != nil {
+					return err
+				}
+				client, err := connection.client()
+				if err != nil {
+					return err
+				}
+				snapshot, err := client.Inspect(cmd.Context(), authorization.Session.ID)
+				if err != nil {
+					if errors.Is(err, browser.ErrEgressBlocked) {
+						return closeEscapedBrowserSession(cmd, database, client, authorization.Session.ID, err)
+					}
+					return err
+				}
+				if err := authorization.VerifyBrowserActionOutcome(snapshot.URL); err != nil {
+					return closeEscapedBrowserSession(cmd, database, client, authorization.Session.ID, err)
+				}
+				return printBrowserInspection(cmd, snapshot, jsonOutput)
+			})
+		},
+	}
+	connection.bind(command)
+	command.Flags().BoolVar(&jsonOutput, "json", false, "Emit the DOM snapshot as JSON")
+	return command
+}
+
+func printBrowserInspection(cmd *cobra.Command, snapshot browser.DOMSnapshot, jsonOutput bool) error {
+	fields := 0
+	for _, form := range snapshot.Forms {
+		fields += len(form.Fields)
+	}
+	text := fmt.Sprintf("URL: %s\nElements: %d\nForms: %d\nFields: %d\nControls: %d\n",
+		snapshot.URL, snapshot.Elements, len(snapshot.Forms), fields, len(snapshot.Controls))
+	if snapshot.Truncated {
+		text += "Truncated: true\n"
+	}
+	return printBrowserResult(cmd, snapshot, "browser inspection", text, jsonOutput)
 }
 
 func printBrowserNavigation(cmd *cobra.Command, navigation browser.Navigation, jsonOutput bool) error {

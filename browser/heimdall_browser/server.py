@@ -106,10 +106,14 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 session = self.worker.manager.open(parse_session_request(payload))
                 self._respond(HTTPStatus.CREATED, session.to_dict(), route)
                 return
-            if method == "GET" and route == "session":
+            if method == "GET" and route == "session" and action == "":
                 self._respond(
                     HTTPStatus.OK, self.worker.manager.get(session_id).to_dict(), route
                 )
+                return
+            if method == "GET" and route == "session" and action == "dom":
+                snapshot = self.worker.manager.inspect(session_id)
+                self._respond(HTTPStatus.OK, snapshot.to_dict(), route)
                 return
             if method == "POST" and route == "session" and action == "navigate":
                 payload = decode_json(self._read_body())
@@ -123,7 +127,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 outcome = self.worker.manager.act(session_id, interaction)
                 self._respond(HTTPStatus.OK, outcome.to_dict(), route)
                 return
-            if method == "DELETE" and route == "session":
+            if method == "DELETE" and route == "session" and action == "":
                 self.worker.manager.close(session_id)
                 self._respond(HTTPStatus.NO_CONTENT, None, route)
                 return
@@ -186,7 +190,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             segments = parts.path[len(prefix) :].split("/")
             if len(segments) == 1 and segments[0]:
                 return "session", segments[0], ""
-            if len(segments) == 2 and segments[0] and segments[1] in ("navigate", "act"):
+            if len(segments) == 2 and segments[0] and segments[1] in ("navigate", "act", "dom"):
                 return "session", segments[0], segments[1]
         raise _NotFound
 

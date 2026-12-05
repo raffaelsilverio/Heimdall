@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from .protocol import Action, ActionOutcome, Navigation, Session
+from .protocol import Action, ActionOutcome, DOMSnapshot, Navigation, Session
 
 
 class DriverUnavailable(Exception):
@@ -22,6 +22,10 @@ class NavigationBlocked(Exception):
 
 class ActionFailed(Exception):
     """Raised when the browser cannot complete an interaction on the page."""
+
+
+class InspectionFailed(Exception):
+    """Raised when the browser cannot produce a DOM snapshot."""
 
 
 class Driver(Protocol):
@@ -38,6 +42,9 @@ class Driver(Protocol):
         ...
 
     def act(self, session_id: str, action: Action) -> ActionOutcome:
+        ...
+
+    def inspect(self, session_id: str) -> DOMSnapshot:
         ...
 
     def close(self, session_id: str) -> None:
@@ -63,6 +70,9 @@ class UnavailableDriver:
         raise DriverUnavailable("the Playwright driver is not enabled")
 
     def act(self, session_id: str, action: Action) -> ActionOutcome:
+        raise DriverUnavailable("the Playwright driver is not enabled")
+
+    def inspect(self, session_id: str) -> DOMSnapshot:
         raise DriverUnavailable("the Playwright driver is not enabled")
 
     def close(self, session_id: str) -> None:

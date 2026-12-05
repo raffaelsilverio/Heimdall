@@ -13,11 +13,18 @@ import uuid
 from datetime import datetime, timezone
 from typing import Callable, Dict
 
-from .driver import ActionFailed, Driver, DriverUnavailable, NavigationBlocked
+from .driver import (
+    ActionFailed,
+    Driver,
+    DriverUnavailable,
+    InspectionFailed,
+    NavigationBlocked,
+)
 from .protocol import (
     PROTOCOL_VERSION,
     Action,
     ActionOutcome,
+    DOMSnapshot,
     Navigation,
     Session,
     SessionRequest,
@@ -65,6 +72,11 @@ class NavigationBlockedError(SessionError):
 
 class ActionFailedError(SessionError):
     code = "action_failed"
+    status = 422
+
+
+class InspectionFailedError(SessionError):
+    code = "inspection_failed"
     status = 422
 
 
@@ -195,6 +207,25 @@ class SessionManager:
             raise
         except Exception as exc:  # pragma: no cover - re-raised with a safe code
             raise DriverFailure("the browser driver could not complete the action") from exc
+
+    def inspect(self, session_id: str) -> DOMSnapshot:
+        with self._lock:
+            if self._closed:
+                raise DriverUnavailableError("the browser worker is shutting down")
+            if session_id not in self._sessions:
+                raise SessionNotFound("session not found")
+        try:
+            return self._driver.inspect(session_id)
+        except NavigationBlocked as exc:
+            raise NavigationBlockedError(str(exc)) from exc
+        except InspectionFailed as exc:
+            raise InspectionFailedError(str(exc)) from exc
+        except DriverUnavailable as exc:
+            raise DriverUnavailableError(str(exc)) from exc
+        except SessionError:
+            raise
+        except Exception as exc:  # pragma: no cover - re-raised with a safe code
+            raise DriverFailure("the browser driver could not inspect the page") from exc
 
     def close(self, session_id: str) -> None:
         with self._lock:

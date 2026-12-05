@@ -305,6 +305,9 @@ func workerError(status int, raw []byte) error {
 	case http.StatusPreconditionFailed:
 		return ErrEgressBlocked
 	case http.StatusUnprocessableEntity:
+		if envelope.Error.Code == "inspection_failed" {
+			return ErrInspectionFailed
+		}
 		return ErrActionFailed
 	case http.StatusBadGateway:
 		return ErrDriverFailure

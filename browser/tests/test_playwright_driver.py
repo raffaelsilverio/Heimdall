@@ -7,9 +7,11 @@ import unittest
 import uuid
 from datetime import datetime, timezone
 
+from heimdall_browser.dom import DOM_SUMMARY_SCRIPT
 from heimdall_browser.driver import (
     ActionFailed,
     DriverUnavailable,
+    InspectionFailed,
     NavigationBlocked,
     UnavailableDriver,
 )
@@ -27,6 +29,8 @@ from heimdall_browser.protocol import (
     MAX_OBSERVATIONS,
     Action,
     ActionOutcome,
+    DOMCounts,
+    DOMSnapshot,
     EgressEntry,
     Navigation,
     ObservedRequest,
@@ -69,6 +73,9 @@ class FakeRuntime:
         self.actions: list[tuple[str, Action]] = []
         self.action_result: ActionOutcome | None = None
         self.act_error: BaseException | None = None
+        self.inspections: list[str] = []
+        self.inspect_result: DOMSnapshot | None = None
+        self.inspect_error: BaseException | None = None
 
     def _record(self) -> None:
         self.thread_ids.add(threading.get_ident())
@@ -112,6 +119,15 @@ class FakeRuntime:
         if self.action_result is not None:
             return self.action_result
         return ActionOutcome(url="https://app.example.test/", navigated=False)
+
+    def inspect(self, session_id: str) -> DOMSnapshot:
+        self._record()
+        if self.inspect_error is not None:
+            raise self.inspect_error
+        self.inspections.append(session_id)
+        if self.inspect_result is not None:
+            return self.inspect_result
+        return inspected_snapshot()
 
     def stop(self) -> None:
         self._record()
@@ -175,6 +191,9 @@ class FakePage:
         self.submit_navigates_to: str | None = None
         self.submit_times_out = False
         self.tag_name = "FORM"
+        self.evaluate_calls: list[str] = []
+        self.evaluate_result: object = None
+        self.evaluate_error: BaseException | None = None
 
     def on(self, event: str, handler: object) -> None:
         self.listeners.setdefault(event, []).append(handler)
@@ -224,6 +243,14 @@ class FakePage:
         self.fill_calls.append((selector, value, timeout))
         if self.fill_error is not None:
             raise self.fill_error
+
+    def evaluate(self, script: str, arg: object = None) -> object:
+        self.evaluate_calls.append(script)
+        if self.evaluate_error is not None:
+            raise self.evaluate_error
+        if self.evaluate_result is not None:
+            return self.evaluate_result
+        return dom_summary()
 
     def locator(self, selector: str) -> "FakeLocator":
         self.locators.append(selector)
@@ -330,6 +357,38 @@ def session(session_id: str | None = None) -> Session:
     )
 
 
+def dom_summary(**overrides: object) -> dict[str, object]:
+    summary: dict[str, object] = {
+        "elements": 3,
+        "forms": [],
+        "controls": [],
+        "counts": {
+            "forms": 0,
+            "inputs": 0,
+            "buttons": 0,
+            "links": 0,
+            "selects": 0,
+            "textareas": 0,
+            "scripts": 0,
+            "iframes": 0,
+        },
+        "truncated": False,
+    }
+    summary.update(overrides)
+    return summary
+
+
+def inspected_snapshot() -> DOMSnapshot:
+    return DOMSnapshot(
+        url="https://app.example.test/",
+        elements=3,
+        counts=DOMCounts(0, 0, 0, 0, 0, 0, 0, 0),
+        forms=(),
+        controls=(),
+        truncated=False,
+    )
+
+
 class BuildDriverTests(unittest.TestCase):
     def test_default_unavailable_driver_fails_closed(self) -> None:
         driver = build_driver("unavailable")
@@ -337,6 +396,8 @@ class BuildDriverTests(unittest.TestCase):
         self.assertFalse(driver.available())
         with self.assertRaises(DriverUnavailable):
             driver.open(session())
+        with self.assertRaises(DriverUnavailable):
+            driver.inspect(str(uuid.uuid4()))
 
     def test_unknown_driver_is_rejected(self) -> None:
         for name in ("", "chromium", "firefox"):
@@ -463,6 +524,35 @@ class PlaywrightDriverTests(unittest.TestCase):
         driver.shutdown()
         with self.assertRaises(DriverUnavailable):
             driver.act(current.session_id, action)
+
+    def test_inspect_requires_a_tracked_context_and_a_valid_snapshot(self) -> None:
+        runtime = FakeRuntime()
+        driver = self.driver(runtime)
+        current = session()
+        driver.open(current)
+        snapshot = driver.inspect(current.session_id)
+        self.assertEqual(snapshot.url, "https://app.example.test/")
+        self.assertEqual(runtime.inspections, [current.session_id])
+
+        runtime.inspect_result = DOMSnapshot(
+            url="about:blank",
+            elements=0,
+            counts=DOMCounts(0, 0, 0, 0, 0, 0, 0, 0),
+            forms=(),
+            controls=(),
+            truncated=False,
+        )
+        with self.assertRaises(DriverUnavailable):
+            driver.inspect(current.session_id)
+
+        with self.assertRaises(DriverUnavailable):
+            driver.inspect("unknown")
+        driver.close(current.session_id)
+        with self.assertRaises(DriverUnavailable):
+            driver.inspect(current.session_id)
+        driver.shutdown()
+        with self.assertRaises(DriverUnavailable):
+            driver.inspect(current.session_id)
 
     def test_duplicate_and_oversubscribed_contexts_are_refused(self) -> None:
         runtime = FakeRuntime()
@@ -796,6 +886,84 @@ class ChromiumRuntimeTests(unittest.TestCase):
             runtime.act(current.session_id, Action(kind="click", selector="#secret"))
         self.assertNotIn("#secret", str(captured.exception))
         runtime.stop()
+
+    def test_inspect_returns_a_secret_free_snapshot(self) -> None:
+        runtime, page, current = self.runtime_with_session()
+        page.url = "https://app.example.test/dashboard?token=page-secret#fragment"
+        page.evaluate_result = dom_summary(
+            elements=7,
+            forms=[
+                {
+                    "action": "/login?token=action-secret",
+                    "method": "POST",
+                    "fields": [
+                        {
+                            "name": "username",
+                            "type": "text",
+                            "required": True,
+                            "disabled": False,
+                            "autocomplete": "username",
+                            "value": "value-secret",
+                        }
+                    ],
+                }
+            ],
+            controls=[
+                {"tag": "a", "type": "", "name": "", "url": "/help?token=link-secret"}
+            ],
+            counts={
+                "forms": 1,
+                "inputs": 1,
+                "buttons": 0,
+                "links": 1,
+                "selects": 0,
+                "textareas": 0,
+                "scripts": 2,
+                "iframes": 0,
+            },
+        )
+        snapshot = runtime.inspect(current.session_id)
+        self.assertEqual(snapshot.url, "https://app.example.test/dashboard")
+        self.assertEqual(snapshot.elements, 7)
+        self.assertEqual(snapshot.forms[0].action, "https://app.example.test/login")
+        self.assertEqual(snapshot.forms[0].method, "post")
+        self.assertEqual(snapshot.controls[0].url, "https://app.example.test/help")
+        self.assertEqual(page.evaluate_calls, [DOM_SUMMARY_SCRIPT])
+        serialized = json.dumps(snapshot.to_dict())
+        for forbidden in (
+            "value-secret",
+            "action-secret",
+            "link-secret",
+            "page-secret",
+            "fragment",
+        ):
+            self.assertNotIn(forbidden, serialized)
+        runtime.stop()
+
+    def test_inspect_requires_an_authorized_page(self) -> None:
+        runtime, page, current = self.runtime_with_session()
+        page.url = "about:blank"
+        with self.assertRaises(InspectionFailed):
+            runtime.inspect(current.session_id)
+        self.assertEqual(page.evaluate_calls, [])
+
+        page.url = "https://evil.example.test/"
+        with self.assertRaises(NavigationBlocked):
+            runtime.inspect(current.session_id)
+        self.assertEqual(page.evaluate_calls, [])
+        runtime.stop()
+
+    def test_inspect_errors_are_generic(self) -> None:
+        runtime, page, current = self.runtime_with_session()
+        page.evaluate_error = RuntimeError("selector #secret exploded")
+        with self.assertRaises(InspectionFailed) as captured:
+            runtime.inspect(current.session_id)
+        self.assertNotIn("#secret", str(captured.exception))
+        runtime.stop()
+
+    def test_inspect_requires_a_started_context(self) -> None:
+        with self.assertRaises(DriverUnavailable):
+            ChromiumRuntime().inspect(str(uuid.uuid4()))
 
     def test_action_requires_a_started_context(self) -> None:
         with self.assertRaises(DriverUnavailable):

@@ -29,6 +29,13 @@ const (
 	MinPolicyRevision         = 1
 	MaxURLBytes               = 2048
 	MaxNavigationObservations = 64
+	MaxDOMForms               = 8
+	MaxDOMFields              = 32
+	MaxDOMControls            = 64
+	MaxDOMNameBytes           = 128
+	MaxDOMTypeBytes           = 32
+	MaxDOMAutocompleteBytes   = 64
+	MaxDOMElements            = 1_000_000_000
 	LoopbackIPv4Address       = "127.0.0.1"
 	LoopbackIPv6Address       = "::1"
 )
@@ -56,6 +63,9 @@ var (
 	// ErrActionFailed reports an interaction the worker could not complete,
 	// for example a selector that never became actionable.
 	ErrActionFailed = errors.New("browser worker could not complete the action")
+	// ErrInspectionFailed reports a DOM snapshot the worker could not produce,
+	// for example before the session navigated to an authorized page.
+	ErrInspectionFailed = errors.New("browser worker could not inspect the page")
 )
 
 // APIError is an unmapped worker response. It never contains the response body.

@@ -25,6 +25,14 @@ MAX_HEADER_NAME_BYTES = 64
 MAX_HEADER_VALUE_BYTES = 512
 MAX_ACTION_SELECTOR_BYTES = 512
 MAX_ACTION_VALUE_BYTES = 1024
+MAX_DOM_FORMS = 8
+MAX_DOM_FIELDS = 32
+MAX_DOM_CONTROLS = 64
+MAX_DOM_TAG_BYTES = 16
+MAX_DOM_NAME_BYTES = 128
+MAX_DOM_TYPE_BYTES = 32
+MAX_DOM_AUTOCOMPLETE_BYTES = 64
+MAX_DOM_ELEMENTS = 1_000_000_000
 
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SCOPE_HASH_PATTERN = re.compile(r"^[0-9a-f]{64}$")
@@ -225,6 +233,111 @@ class ActionOutcome:
             "url": self.url,
             "navigated": self.navigated,
             "requests": [request.to_dict() for request in self.requests],
+            "truncated": self.truncated,
+        }
+
+
+@dataclass(frozen=True)
+class DOMField:
+    """Structural metadata for one form control.
+
+    Only the name, type, and HTML state flags are exposed. Values, placeholders,
+    labels, text content, and arbitrary attributes are never collected.
+    """
+
+    name: str
+    type: str
+    required: bool
+    disabled: bool
+    autocomplete: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "type": self.type,
+            "required": self.required,
+            "disabled": self.disabled,
+            "autocomplete": self.autocomplete,
+        }
+
+
+@dataclass(frozen=True)
+class DOMForm:
+    action: str
+    method: str
+    fields: tuple[DOMField, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action,
+            "method": self.method,
+            "fields": [field.to_dict() for field in self.fields],
+        }
+
+
+@dataclass(frozen=True)
+class DOMControl:
+    tag: str
+    type: str
+    name: str
+    url: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tag": self.tag,
+            "type": self.type,
+            "name": self.name,
+            "url": self.url,
+        }
+
+
+@dataclass(frozen=True)
+class DOMCounts:
+    forms: int
+    inputs: int
+    buttons: int
+    links: int
+    selects: int
+    textareas: int
+    scripts: int
+    iframes: int
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "forms": self.forms,
+            "inputs": self.inputs,
+            "buttons": self.buttons,
+            "links": self.links,
+            "selects": self.selects,
+            "textareas": self.textareas,
+            "scripts": self.scripts,
+            "iframes": self.iframes,
+        }
+
+
+@dataclass(frozen=True)
+class DOMSnapshot:
+    """Bounded, secret-free structural snapshot of the current page.
+
+    The snapshot never contains page text, control values, cookies, storage, or
+    arbitrary attributes. URLs are sanitized and lists are capped; ``truncated``
+    reports that a cap was reached.
+    """
+
+    url: str
+    elements: int
+    counts: DOMCounts
+    forms: tuple[DOMForm, ...]
+    controls: tuple[DOMControl, ...]
+    truncated: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "url": self.url,
+            "elements": self.elements,
+            "counts": self.counts.to_dict(),
+            "forms": [form.to_dict() for form in self.forms],
+            "controls": [control.to_dict() for control in self.controls],
             "truncated": self.truncated,
         }
 

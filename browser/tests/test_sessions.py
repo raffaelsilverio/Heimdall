@@ -7,11 +7,14 @@ from datetime import datetime, timezone
 from heimdall_browser.driver import (
     ActionFailed,
     DriverUnavailable,
+    InspectionFailed,
     NavigationBlocked,
 )
 from heimdall_browser.protocol import (
     Action,
     ActionOutcome,
+    DOMCounts,
+    DOMSnapshot,
     EgressEntry,
     Navigation,
     RequestProfile,
@@ -22,6 +25,7 @@ from heimdall_browser.sessions import (
     ActionFailedError,
     DriverFailure,
     DriverUnavailableError,
+    InspectionFailedError,
     NavigationBlockedError,
     SessionExists,
     SessionLimitReached,
@@ -51,6 +55,9 @@ class FakeDriver:
         self.fail_act = False
         self.blocked_act = False
         self.actions: list[tuple[str, Action]] = []
+        self.fail_inspect = False
+        self.blocked_inspect = False
+        self.inspections: list[str] = []
 
     def available(self) -> bool:
         return self.is_available
@@ -75,6 +82,21 @@ class FakeDriver:
             raise ActionFailed("action failed")
         self.actions.append((session_id, action))
         return ActionOutcome(url="https://app.example.test/", navigated=False)
+
+    def inspect(self, session_id: str) -> DOMSnapshot:
+        if self.blocked_inspect:
+            raise NavigationBlocked("blocked")
+        if self.fail_inspect:
+            raise InspectionFailed("inspection failed")
+        self.inspections.append(session_id)
+        return DOMSnapshot(
+            url="https://app.example.test/",
+            elements=1,
+            counts=DOMCounts(0, 0, 0, 0, 0, 0, 0, 0),
+            forms=(),
+            controls=(),
+            truncated=False,
+        )
 
     def close(self, session_id: str) -> None:
         if self.fail_close:
@@ -227,6 +249,31 @@ class SessionManagerTests(unittest.TestCase):
         manager.close_all()
         with self.assertRaises(DriverUnavailableError):
             manager.act(session.session_id, action)
+
+    def test_inspection_requires_a_live_session_and_maps_driver_errors(self) -> None:
+        manager, driver = self.manager()
+        session = manager.open(request())
+        snapshot = manager.inspect(session.session_id)
+        self.assertEqual(snapshot.url, "https://app.example.test/")
+        self.assertEqual(driver.inspections, [session.session_id])
+
+        driver.fail_inspect = True
+        with self.assertRaises(InspectionFailedError) as failed:
+            manager.inspect(session.session_id)
+        self.assertEqual(failed.exception.code, "inspection_failed")
+        self.assertEqual(failed.exception.status, 422)
+
+        driver.blocked_inspect = True
+        with self.assertRaises(NavigationBlockedError):
+            manager.inspect(session.session_id)
+
+        manager.close(session.session_id)
+        with self.assertRaises(SessionNotFound):
+            manager.inspect(session.session_id)
+
+        manager.close_all()
+        with self.assertRaises(DriverUnavailableError):
+            manager.inspect(session.session_id)
 
     def test_close_all_releases_sessions(self) -> None:
         manager, driver = self.manager()
